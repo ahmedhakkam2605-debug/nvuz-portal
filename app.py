@@ -11,7 +11,7 @@ st.set_page_config(page_title="إدارة الكشوفات", layout="wide")
 
 
 def clean_id(val) -> str:
-    if val is None:
+    if val is None or pd.isna(val):
         return ""
     s = str(val).strip()
     return re.sub(r"\.0$", "", s).strip()
@@ -34,7 +34,8 @@ def call_sheet_api(action: str, sheet_name: str, rows=None) -> dict:
     resp.raise_for_status()
     data = resp.json()
     if data.get("status") != "ok":
-        raise RuntimeError(data.get("message", "Sheet API Error"))
+        st.error(f"رد السيرفر ({sheet_name}): {data}")
+        st.stop()
     return data
 
 
@@ -45,7 +46,15 @@ def load_df(sheet_name: str) -> pd.DataFrame:
 
 
 def replace_sheet(sheet_name: str, rows: list):
-    call_sheet_api("replace_all", sheet_name, rows=rows)
+    clean_rows = []
+    for r in rows:
+        clean_rows.append([
+            "" if pd.isna(cell) else (
+                cell.strftime("%Y-%m-%d %H:%M:%S") if hasattr(cell, "strftime") else str(cell)
+            )
+            for cell in r
+        ])
+    call_sheet_api("replace_all", sheet_name, rows=clean_rows)
 
 
 def get_settings() -> dict:
@@ -61,8 +70,8 @@ def get_settings() -> dict:
     if df.empty or "Key" not in df.columns or "Value" not in df.columns:
         return defaults
     for _, row in df.iterrows():
-        k = str(row["Key"]).strip()
-        v = str(row["Value"]).strip()
+        k = "" if pd.isna(row["Key"]) else str(row["Key"]).strip()
+        v = "" if pd.isna(row["Value"]) else str(row["Value"]).strip()
         if k:
             defaults[k] = v
     return defaults
@@ -80,19 +89,22 @@ def parse_registration_excel(uploaded_file) -> pd.DataFrame:
         raw_df = pd.read_excel(uploaded_file, sheet_name=sheet, header=None)
         if raw_df.shape[0] < 4:
             continue
-        course_title = str(raw_df.iloc[0, 0]).strip()
+        course_val = raw_df.iloc[0, 0]
+        course_title = "" if pd.isna(course_val) else str(course_val).strip()
         headers = raw_df.iloc[2].tolist()
         data_df = raw_df.iloc[3:].copy()
         data_df.columns = headers
         if "Code" in data_df.columns and "Student Name" in data_df.columns:
             data_df = data_df.dropna(subset=["Code"])
             data_df["Code"] = data_df["Code"].apply(clean_id)
-            data_df["Student Name"] = data_df["Student Name"].astype(str).str.strip()
+            data_df["Student Name"] = data_df["Student Name"].fillna("").astype(str).str.strip()
             data_df["Course"] = course_title
+            data_df = data_df[data_df["Code"] != ""]
             all_records.append(data_df[["Code", "Student Name", "Course"]])
     if not all_records:
         return pd.DataFrame(columns=["Code", "Student Name", "Course"])
-    return pd.concat(all_records, ignore_index=True).drop_duplicates()
+    combined = pd.concat(all_records, ignore_index=True).drop_duplicates().fillna("")
+    return combined
 
 
 def build_course_pdf_bytes(event_title: str, course_full: str, students_df: pd.DataFrame) -> bytes:
@@ -128,11 +140,12 @@ def build_course_pdf_bytes(event_title: str, course_full: str, students_df: pd.D
 
     rows_html = ""
     for idx, row in students_sorted.iterrows():
+        s_name = "" if pd.isna(row["Student_Name"]) else str(row["Student_Name"]).strip()
         rows_html += f"""
         <tr>
             <td>{idx + 1}</td>
             <td>{clean_id(row['Student_ID'])}</td>
-            <td>{str(row['Student_Name']).strip()}</td>
+            <td>{s_name}</td>
             <td></td>
         </tr>
         """
@@ -337,6 +350,7 @@ with tab2:
         if reg_file and st.button("تحديث المواد"):
             df_reg = parse_registration_excel(reg_file)
             if not df_reg.empty:
+                df_reg = df_reg.fillna("")
                 replace_sheet("Registrations_Data", [df_reg.columns.tolist()] + df_reg.values.tolist())
             st.success(f"تم تحديث {len(df_reg)} سجل.")
 
@@ -347,9 +361,9 @@ with tab2:
             df_adv = pd.read_excel(adv_file).iloc[:, :3].dropna(how="all")
             df_adv.columns = ["Student_ID", "Student_Name", "Advisor_Name"]
             df_adv["Student_ID"] = df_adv["Student_ID"].apply(clean_id)
-            df_adv["Student_Name"] = df_adv["Student_Name"].astype(str).str.strip()
-            df_adv["Advisor_Name"] = df_adv["Advisor_Name"].astype(str).str.strip()
-            df_adv = df_adv[(df_adv["Student_ID"] != "") & (df_adv["Advisor_Name"] != "")]
+            df_adv["Student_Name"] = df_adv["Student_Name"].fillna("").astype(str).str.strip()
+            df_adv["Advisor_Name"] = df_adv["Advisor_Name"].fillna("").astype(str).str.strip()
+            df_adv = df_adv[(df_adv["Student_ID"] != "") & (df_adv["Advisor_Name"] != "")].fillna("")
             if not df_adv.empty:
                 replace_sheet("Advisors_Data", [df_adv.columns.tolist()] + df_adv.values.tolist())
             st.success(f"تم تحديث {len(df_adv)} سجل.")
