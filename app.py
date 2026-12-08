@@ -1,53 +1,13 @@
-import hashlib
 import io
 import os
 import re
 import zipfile
-from datetime import datetime
-
 import pandas as pd
 import requests
 import streamlit as st
 from weasyprint import HTML
 
-st.set_page_config(
-    page_title="بوابة التسجيل",
-    layout="wide",
-    initial_sidebar_state="collapsed",
-)
-
-# إخفاء شريط Streamlit العلوي وأيقونات Edit / Share / GitHub قدر الإمكان
-st.markdown(
-    """
-    <style>
-        #MainMenu {visibility: hidden;}
-        footer {visibility: hidden;}
-        header[data-testid="stHeader"] {display: none;}
-        div[data-testid="stToolbar"] {display: none;}
-        div[data-testid="stDecoration"] {display: none;}
-        div[data-testid="stStatusWidget"] {display: none;}
-        .viewerBadge_container__r5tak,
-        .styles_viewerBadge__1yB5_,
-        [data-testid="manage-app-button"] {
-            display: none !important;
-        }
-        .admin-secret-link {
-            margin-top: 40px;
-            text-align: center;
-            opacity: 0.22;
-            font-size: 12px;
-        }
-        .admin-secret-link a {
-            color: inherit;
-            text-decoration: none;
-        }
-        .admin-secret-link:hover {
-            opacity: 0.85;
-        }
-    </style>
-    """,
-    unsafe_allow_html=True,
-)
+st.set_page_config(page_title="إدارة الكشوفات", layout="wide")
 
 
 def clean_id(val) -> str:
@@ -55,10 +15,6 @@ def clean_id(val) -> str:
         return ""
     s = str(val).strip()
     return re.sub(r"\.0$", "", s).strip()
-
-
-def hash_val(val: str) -> str:
-    return hashlib.sha256(val.strip().encode()).hexdigest()
 
 
 def split_course_code_name(course_full: str):
@@ -69,8 +25,8 @@ def split_course_code_name(course_full: str):
 
 
 def call_sheet_api(action: str, sheet_name: str, rows=None) -> dict:
-    url = st.secrets["apps_script_url"]
-    token = st.secrets["apps_script_token"]
+    url = str(st.secrets["apps_script_url"]).strip()
+    token = str(st.secrets["apps_script_token"]).strip()
     payload = {"token": token, "action": action, "sheet": sheet_name}
     if rows is not None:
         payload["rows"] = rows
@@ -90,10 +46,6 @@ def load_df(sheet_name: str) -> pd.DataFrame:
 
 def replace_sheet(sheet_name: str, rows: list):
     call_sheet_api("replace_all", sheet_name, rows=rows)
-
-
-def append_sheet(sheet_name: str, rows: list):
-    call_sheet_api("append_rows", sheet_name, rows=rows)
 
 
 def get_settings() -> dict:
@@ -154,7 +106,7 @@ def build_course_pdf_bytes(event_title: str, course_full: str, students_df: pd.D
 
     if os.path.exists(right_logo_path):
         right_logo_html = (
-            f'<img src="file://{right_logo_path}" alt="NVU Logo" '
+            f'<img src="file://{right_logo_path}" alt="Right Logo" '
             f'style="height: 58px; width: auto; object-fit: contain;">'
         )
     else:
@@ -165,7 +117,7 @@ def build_course_pdf_bytes(event_title: str, course_full: str, students_df: pd.D
 
     if os.path.exists(left_logo_path):
         left_logo_html = (
-            f'<img src="file://{left_logo_path}" alt="Faculty Logo" '
+            f'<img src="file://{left_logo_path}" alt="Left Logo" '
             f'style="height: 46px; width: auto; object-fit: contain;">'
         )
     else:
@@ -205,29 +157,10 @@ def build_course_pdf_bytes(event_title: str, course_full: str, students_df: pd.D
     font-size: 10.5pt;
     line-height: 1.45;
   }}
-  .top-header {{
-    display: table;
-    width: 100%;
-    margin-bottom: 6px;
-  }}
-  .top-right {{
-    display: table-cell;
-    width: 25%;
-    text-align: right;
-    vertical-align: middle;
-  }}
-  .top-center {{
-    display: table-cell;
-    width: 35%;
-    text-align: center;
-    vertical-align: middle;
-  }}
-  .top-left {{
-    display: table-cell;
-    width: 40%;
-    text-align: left;
-    vertical-align: middle;
-  }}
+  .top-header {{ display: table; width: 100%; margin-bottom: 6px; }}
+  .top-right {{ display: table-cell; width: 25%; text-align: right; vertical-align: middle; }}
+  .top-center {{ display: table-cell; width: 35%; text-align: center; vertical-align: middle; }}
+  .top-left {{ display: table-cell; width: 40%; text-align: left; vertical-align: middle; }}
   .event-title {{
     text-align: center;
     font-family: 'Noto Kufi Arabic', 'Noto Sans Arabic', sans-serif;
@@ -235,132 +168,54 @@ def build_course_pdf_bytes(event_title: str, course_full: str, students_df: pd.D
     font-weight: bold;
     margin: 6px 0 10px 0;
   }}
-  table.meta-table {{
-    width: 100%;
-    border-collapse: collapse;
-    margin-bottom: 10px;
-    direction: ltr;
-  }}
-  table.meta-table td {{
-    border: 1px solid #1a1a1a;
-    padding: 6px 8px;
-    text-align: center;
-    font-size: 10pt;
-  }}
-  table.meta-table td.label-cell {{
-    font-weight: bold;
-    width: 15%;
-    background-color: #f3f4f6;
-  }}
-  table.meta-table td.val-cell {{
-    width: 35%;
-    font-weight: bold;
-  }}
+  table.meta-table {{ width: 100%; border-collapse: collapse; margin-bottom: 10px; direction: ltr; }}
+  table.meta-table td {{ border: 1px solid #1a1a1a; padding: 6px 8px; text-align: center; font-size: 10pt; }}
+  table.meta-table td.label-cell {{ font-weight: bold; width: 15%; background-color: #f3f4f6; }}
+  table.meta-table td.val-cell {{ width: 35%; font-weight: bold; }}
   .sub-bar {{
-    display: table;
-    width: 100%;
-    margin: 8px 0;
-    font-family: 'Noto Kufi Arabic', 'Noto Sans Arabic', sans-serif;
-    font-weight: bold;
-    font-size: 9.5pt;
+    display: table; width: 100%; margin: 8px 0;
+    font-family: 'Noto Kufi Arabic', 'Noto Sans Arabic', sans-serif; font-weight: bold; font-size: 9.5pt;
   }}
-  .sub-bar-right {{
-    display: table-cell;
-    text-align: right;
-    width: 55%;
-  }}
-  .sub-bar-left {{
-    display: table-cell;
-    text-align: left;
-    width: 45%;
-  }}
-  table.students-table {{
-    width: 100%;
-    border-collapse: collapse;
-    margin-bottom: 10px;
-  }}
+  .sub-bar-right {{ display: table-cell; text-align: right; width: 55%; }}
+  .sub-bar-left {{ display: table-cell; text-align: left; width: 45%; }}
+  table.students-table {{ width: 100%; border-collapse: collapse; margin-bottom: 10px; }}
   table.students-table th, table.students-table td {{
-    border: 1px solid #1a1a1a;
-    padding: 6px 8px;
-    text-align: center;
-    font-size: 10pt;
+    border: 1px solid #1a1a1a; padding: 6px 8px; text-align: center; font-size: 10pt;
   }}
   table.students-table th {{
     font-family: 'Noto Kufi Arabic', 'Noto Sans Arabic', sans-serif;
-    background-color: #eceff1;
-    font-weight: bold;
-    font-size: 9.5pt;
+    background-color: #eceff1; font-weight: bold; font-size: 9.5pt;
   }}
   tr {{ page-break-inside: avoid; }}
   .counts-bar {{
-    display: table;
-    width: 100%;
-    margin: 8px 0;
-    font-family: 'Noto Kufi Arabic', 'Noto Sans Arabic', sans-serif;
-    font-weight: bold;
-    font-size: 9.5pt;
+    display: table; width: 100%; margin: 8px 0;
+    font-family: 'Noto Kufi Arabic', 'Noto Sans Arabic', sans-serif; font-weight: bold; font-size: 9.5pt;
   }}
-  .counts-right {{
-    display: table-cell;
-    text-align: right;
-    width: 50%;
-  }}
-  .counts-left {{
-    display: table-cell;
-    text-align: left;
-    width: 50%;
-  }}
-  table.absence-table {{
-    width: 100%;
-    border-collapse: collapse;
-    margin-bottom: 16px;
-  }}
+  .counts-right {{ display: table-cell; text-align: right; width: 50%; }}
+  .counts-left {{ display: table-cell; text-align: left; width: 50%; }}
+  table.absence-table {{ width: 100%; border-collapse: collapse; margin-bottom: 16px; }}
   table.absence-table th, table.absence-table td {{
-    border: 1px solid #1a1a1a;
-    padding: 5px 6px;
-    text-align: center;
-    font-size: 9.5pt;
-    height: 24px;
+    border: 1px solid #1a1a1a; padding: 5px 6px; text-align: center; font-size: 9.5pt; height: 24px;
   }}
   table.absence-table th {{
     font-family: 'Noto Kufi Arabic', 'Noto Sans Arabic', sans-serif;
-    background-color: #eceff1;
-    font-weight: bold;
+    background-color: #eceff1; font-weight: bold;
   }}
   .sig-footer {{
-    display: table;
-    width: 100%;
-    margin-top: 16px;
-    font-family: 'Noto Kufi Arabic', 'Noto Sans Arabic', sans-serif;
-    font-weight: bold;
-    font-size: 10.5pt;
+    display: table; width: 100%; margin-top: 16px;
+    font-family: 'Noto Kufi Arabic', 'Noto Sans Arabic', sans-serif; font-weight: bold; font-size: 10.5pt;
   }}
-  .sig-right {{
-    display: table-cell;
-    text-align: center;
-    width: 50%;
-  }}
-  .sig-left {{
-    display: table-cell;
-    text-align: center;
-    width: 50%;
-  }}
+  .sig-right {{ display: table-cell; text-align: center; width: 50%; }}
+  .sig-left {{ display: table-cell; text-align: center; width: 50%; }}
 </style>
 </head>
 <body>
-
   <div class="top-header">
-    <div class="top-right">
-      {right_logo_html}
-    </div>
+    <div class="top-right">{right_logo_html}</div>
     <div class="top-center"></div>
-    <div class="top-left">
-      {left_logo_html}
-    </div>
+    <div class="top-left">{left_logo_html}</div>
   </div>
-
   <div class="event-title">{event_title}</div>
-
   <table class="meta-table">
     <tr>
       <td class="label-cell">Subject</td>
@@ -381,12 +236,10 @@ def build_course_pdf_bytes(event_title: str, course_full: str, students_df: pd.D
       <td class="val-cell"></td>
     </tr>
   </table>
-
   <div class="sub-bar">
     <div class="sub-bar-right">اسم المراقب : ........................................</div>
     <div class="sub-bar-left">عدد الطلاب : ({total_count})</div>
   </div>
-
   <table class="students-table">
     <thead>
       <tr>
@@ -400,12 +253,10 @@ def build_course_pdf_bytes(event_title: str, course_full: str, students_df: pd.D
       {rows_html}
     </tbody>
   </table>
-
   <div class="counts-bar">
     <div class="counts-right">عدد الحضور : .................</div>
     <div class="counts-left">عدد الغياب : .................</div>
   </div>
-
   <table class="absence-table">
     <thead>
       <tr>
@@ -418,312 +269,159 @@ def build_course_pdf_bytes(event_title: str, course_full: str, students_df: pd.D
       <tr><td></td><td></td></tr>
     </thead>
   </table>
-
   <div class="sig-footer">
     <div class="sig-right">توقيع مراقب اللجنة</div>
     <div class="sig-left">توقيع أستاذ المقرر</div>
   </div>
-
 </body>
 </html>"""
     return HTML(string=html_content, base_url=base_dir).write_pdf()
 
 
-if "admin_auth" not in st.session_state:
-    st.session_state.admin_auth = False
+if "authed" not in st.session_state:
+    st.session_state.authed = False
 
-query_params = st.query_params
-wants_admin = str(query_params.get("admin", "")).lower() in ("1", "true", "yes", "portal")
+if not st.session_state.authed:
+    st.title("تسجيل دخول الإدارة")
+    pw = st.text_input("كلمة المرور:", type="password")
+    if st.button("دخول", type="primary"):
+        if pw == str(st.secrets["admin_password"]):
+            st.session_state.authed = True
+            st.rerun()
+        else:
+            st.error("كلمة المرور غير صحيحة.")
+    st.stop()
 
 settings = get_settings()
-st.title(settings["event_name"])
+st.title(f"إدارة — {settings['event_name']}")
 
-# ==========================================================
-# 1. بوابة الأدمن (مخفية - تفتح فقط عبر ?admin=1 أو الرابط السري)
-# ==========================================================
-if wants_admin:
-    if not st.session_state.admin_auth:
-        st.subheader("دخول الإدارة")
-        admin_pw = st.text_input("كلمة المرور:", type="password")
-        col_a, col_b = st.columns([1, 4])
-        with col_a:
-            if st.button("دخول", type="primary"):
-                secret_pw = str(st.secrets["admin_password"])
-                if admin_pw == secret_pw or hash_val(admin_pw) == secret_pw:
-                    st.session_state.admin_auth = True
-                    st.rerun()
-                else:
-                    st.error("كلمة المرور غير صحيحة.")
-        with col_b:
-            if st.button("العودة لصفحة التسجيل"):
-                st.query_params.clear()
-                st.rerun()
-        st.stop()
+if st.button("تسجيل خروج"):
+    st.session_state.authed = False
+    st.rerun()
 
-    # لوحة تحكم الأدمن بعد التحقق
-    top_bar_1, top_bar_2 = st.columns([5, 1])
-    with top_bar_1:
-        status_badge = "🟢 Open (مفتوح)" if settings["registration_status"] == "Open" else "🔴 Closed (مغلق)"
-        st.caption(f"لوحة التحكم | الحالة الحالية: {status_badge}")
-    with top_bar_2:
-        if st.button("خروج"):
-            st.session_state.admin_auth = False
-            st.query_params.clear()
-            st.rerun()
+tab1, tab2, tab3, tab4 = st.tabs([
+    "⚙️ الإعدادات والتقديم",
+    "📤 رفع الإكسيل",
+    "📊 متابعة المرشدين",
+    "🖨️ تصدير PDF",
+])
 
-    tab1, tab2, tab3, tab4 = st.tabs([
-        "⚙️ فتح/قفل التقديم والإعدادات",
-        "📤 رفع الملفات",
-        "📊 متابعة المرشدين",
-        "🖨️ كشوفات PDF والتصدير",
-    ])
+with tab1:
+    new_event = st.text_input("اسم الـ Event:", value=settings["event_name"])
+    new_status = st.radio(
+        "حالة التقديم للمرشدين:",
+        ["Open", "Closed"],
+        index=0 if settings["registration_status"] == "Open" else 1,
+        horizontal=True,
+    )
+    new_max = st.number_input(
+        "الحد الأقصى للمواد لكل طالب:",
+        min_value=1,
+        max_value=20,
+        value=int(settings.get("max_courses_per_student", "5") or 5),
+    )
+    if st.button("حفظ الإعدادات", type="primary"):
+        save_settings({
+            "event_name": new_event.strip(),
+            "registration_status": new_status,
+            "max_courses_per_student": str(new_max),
+        })
+        st.success("تم حفظ الإعدادات.")
+        st.rerun()
 
-    with tab1:
-        st.subheader("التحكم في التقديم وإعدادات الـ Event")
-        new_event = st.text_input("اسم الـ Event (يظهر في عنوان الكشوفات):", value=settings["event_name"])
-        new_status = st.radio(
-            "حالة التقديم للمرشدين الأكاديميين:",
-            ["Open", "Closed"],
-            index=0 if settings["registration_status"] == "Open" else 1,
-            horizontal=True,
-        )
-        new_max = st.number_input(
-            "الحد الأقصى للمواد لكل طالب:",
-            min_value=1,
-            max_value=20,
-            value=int(settings.get("max_courses_per_student", "5") or 5),
-        )
-        if st.button("حفظ الإعدادات", type="primary"):
-            save_settings({
-                "event_name": new_event.strip(),
-                "registration_status": new_status,
-                "max_courses_per_student": str(new_max),
-            })
-            st.success("تم حفظ الإعدادات وتحديث حالة التقديم.")
-            st.rerun()
+with tab2:
+    c1, c2 = st.columns(2)
+    with c1:
+        st.markdown("**ملف تسجيل المواد (.xlsx)**")
+        reg_file = st.file_uploader("اختر الملف", type=["xlsx"], key="reg_up")
+        if reg_file and st.button("تحديث المواد"):
+            df_reg = parse_registration_excel(reg_file)
+            if not df_reg.empty:
+                replace_sheet("Registrations_Data", [df_reg.columns.tolist()] + df_reg.values.tolist())
+            st.success(f"تم تحديث {len(df_reg)} سجل.")
 
-    with tab2:
-        st.subheader("رفع وتحديث ملفات الإكسيل")
-        c1, c2 = st.columns(2)
-        with c1:
-            st.markdown("**1. ملف تسجيل المواد (Courses Registrations)**")
-            reg_file = st.file_uploader("اختر ملف (.xlsx)", type=["xlsx"], key="up_reg")
-            if reg_file and st.button("رفع وتحديث المواد"):
-                with st.spinner("جاري التحليل والرفع..."):
-                    df_reg = parse_registration_excel(reg_file)
-                    if not df_reg.empty:
-                        replace_sheet("Registrations_Data", [df_reg.columns.tolist()] + df_reg.values.tolist())
-                    st.success(f"تم تحديث {len(df_reg)} سجل.")
+    with c2:
+        st.markdown("**ملف المرشدين (.xlsx) — ID | Name | Advisor**")
+        adv_file = st.file_uploader("اختر الملف", type=["xlsx"], key="adv_up")
+        if adv_file and st.button("تحديث المرشدين"):
+            df_adv = pd.read_excel(adv_file).iloc[:, :3].dropna(how="all")
+            df_adv.columns = ["Student_ID", "Student_Name", "Advisor_Name"]
+            df_adv["Student_ID"] = df_adv["Student_ID"].apply(clean_id)
+            df_adv["Student_Name"] = df_adv["Student_Name"].astype(str).str.strip()
+            df_adv["Advisor_Name"] = df_adv["Advisor_Name"].astype(str).str.strip()
+            df_adv = df_adv[(df_adv["Student_ID"] != "") & (df_adv["Advisor_Name"] != "")]
+            if not df_adv.empty:
+                replace_sheet("Advisors_Data", [df_adv.columns.tolist()] + df_adv.values.tolist())
+            st.success(f"تم تحديث {len(df_adv)} سجل.")
 
-        with c2:
-            st.markdown("**2. ملف المرشدين (Col A: ID, Col B: Name, Col C: Advisor)**")
-            adv_file = st.file_uploader("اختر ملف (.xlsx)", type=["xlsx"], key="up_adv")
-            if adv_file and st.button("رفع وتحديث المرشدين"):
-                with st.spinner("جاري الرفع..."):
-                    df_adv = pd.read_excel(adv_file)
-                    df_adv = df_adv.iloc[:, :3].dropna(how="all")
-                    df_adv.columns = ["Student_ID", "Student_Name", "Advisor_Name"]
-                    df_adv["Student_ID"] = df_adv["Student_ID"].apply(clean_id)
-                    df_adv["Student_Name"] = df_adv["Student_Name"].astype(str).str.strip()
-                    df_adv["Advisor_Name"] = df_adv["Advisor_Name"].astype(str).str.strip()
-                    df_adv = df_adv[(df_adv["Student_ID"] != "") & (df_adv["Advisor_Name"] != "")]
-
-                    if not df_adv.empty:
-                        replace_sheet("Advisors_Data", [df_adv.columns.tolist()] + df_adv.values.tolist())
-                    st.success(f"تم تحديث {len(df_adv)} سجل.")
-
-    with tab3:
-        st.subheader("متابعة عدد الطلاب والطلبات لكل مرشد")
-        adv_df = load_df("Advisors_Data")
-        req_df = load_df("Event_Requests")
-        if not req_df.empty and "Event_Name" in req_df.columns:
-            req_ev = req_df[
-                req_df["Event_Name"].astype(str).str.strip() == settings["event_name"]
-            ].copy()
-        else:
-            req_ev = pd.DataFrame()
-
-        if not adv_df.empty:
-            total_per_adv = (
-                adv_df.assign(SID=adv_df["Student_ID"].apply(clean_id))
-                .groupby("Advisor_Name")["SID"]
-                .nunique()
-                .reset_index(name="إجمالي الطلاب")
-            )
-            if not req_ev.empty:
-                req_ev["SID"] = req_ev["Student_ID"].apply(clean_id)
-                done_st = (
-                    req_ev.groupby("Advisor_Name")["SID"]
-                    .nunique()
-                    .reset_index(name="طلاب تم تسجيلهم")
-                )
-                done_cr = (
-                    req_ev.groupby("Advisor_Name")
-                    .size()
-                    .reset_index(name="إجمالي المواد المسجلة")
-                )
-                summary = (
-                    total_per_adv.merge(done_st, on="Advisor_Name", how="left")
-                    .merge(done_cr, on="Advisor_Name", how="left")
-                    .fillna(0)
-                )
-                summary["طلاب تم تسجيلهم"] = summary["طلاب تم تسجيلهم"].astype(int)
-                summary["إجمالي المواد المسجلة"] = summary["إجمالي المواد المسجلة"].astype(int)
-            else:
-                summary = total_per_adv
-                summary["طلاب تم تسجيلهم"] = 0
-                summary["إجمالي المواد المسجلة"] = 0
-
-            st.dataframe(summary, use_container_width=True)
-        else:
-            st.info("ارفع ملف المرشدين أولاً.")
-
-    with tab4:
-        st.subheader("تصدير كشوفات PDF لكل مادة")
-        req_df = load_df("Event_Requests")
-        if req_df.empty:
-            st.info("لا توجد طلبات مسجلة بعد.")
-        else:
-            req_ev = req_df[
-                req_df["Event_Name"].astype(str).str.strip() == settings["event_name"]
-            ].copy()
-            st.dataframe(req_ev, use_container_width=True)
-
-            if not req_ev.empty:
-                courses_list = sorted(req_ev["Course"].dropna().astype(str).str.strip().unique().tolist())
-                col_pdf1, col_pdf2 = st.columns(2)
-
-                with col_pdf1:
-                    sel_course = st.selectbox("تحميل كشف PDF لمادة محددة:", courses_list)
-                    if st.button("توليد PDF للمادة المختارة"):
-                        sub_c = req_ev[req_ev["Course"].astype(str).str.strip() == sel_course]
-                        pdf_data = build_course_pdf_bytes(settings["event_name"], sel_course, sub_c)
-                        safe_name = re.sub(r"[^\w\-]+", "_", sel_course)
-                        st.download_button(
-                            label=f"📥 تحميل {safe_name}.pdf",
-                            data=pdf_data,
-                            file_name=f"{safe_name}.pdf",
-                            mime="application/pdf",
-                        )
-
-                with col_pdf2:
-                    st.markdown("**تحميل كل المواد دفعة واحدة (ملف ZIP):**")
-                    if st.button("توليد ملف ZIP لكل المواد"):
-                        zip_buffer = io.BytesIO()
-                        with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zf:
-                            for c in courses_list:
-                                sub_c = req_ev[req_ev["Course"].astype(str).str.strip() == c]
-                                pdf_bytes = build_course_pdf_bytes(settings["event_name"], c, sub_c)
-                                safe_c = re.sub(r"[^\w\-]+", "_", c)
-                                zf.writestr(f"{safe_c}.pdf", pdf_bytes)
-                        st.download_button(
-                            label="📦 تحميل جميع كشوفات المواد (ZIP)",
-                            data=zip_buffer.getvalue(),
-                            file_name=f"{re.sub(r'[^\\w\\-]+', '_', settings['event_name'])}_PDFs.zip",
-                            mime="application/zip",
-                        )
-
-# ==========================================================
-# 2. الواجهة الأساسية للمرشدين (مباشرة بدون باسوورد)
-# ==========================================================
-else:
-    if settings.get("registration_status") != "Open":
-        st.warning("⛔ التسجيل مغلق حالياً.")
-        st.markdown('<div class="admin-secret-link"><a href="?admin=1">•</a></div>', unsafe_allow_html=True)
-        st.stop()
-
+with tab3:
     adv_df = load_df("Advisors_Data")
-    reg_df = load_df("Registrations_Data")
     req_df = load_df("Event_Requests")
-    max_allowed = int(settings.get("max_courses_per_student", "5") or 5)
-
-    if adv_df.empty or reg_df.empty:
-        st.info("جاري تجهيز بيانات التسجيل.")
-        st.markdown('<div class="admin-secret-link"><a href="?admin=1">•</a></div>', unsafe_allow_html=True)
-        st.stop()
-
-    advisors_list = sorted(
-        adv_df["Advisor_Name"].dropna().astype(str).str.strip().unique().tolist()
-    )
-    advisor_name = st.selectbox("اختر اسم المرشد الأكاديمي:", advisors_list)
-
-    my_students = adv_df[adv_df["Advisor_Name"].astype(str).str.strip() == advisor_name].copy()
-    my_students["SID"] = my_students["Student_ID"].apply(clean_id)
-    my_students["Label"] = (
-        my_students["SID"] + " - " + my_students["Student_Name"].astype(str).str.strip()
-    )
-
-    selected_label = st.selectbox("اختر الطالب:", my_students["Label"].tolist())
-    selected_id = selected_label.split(" - ", 1)[0].strip()
-    selected_name = selected_label.split(" - ", 1)[1].strip()
-
-    student_courses = sorted(
-        reg_df[reg_df["Code"].apply(clean_id) == selected_id]["Course"]
-        .dropna()
-        .unique()
-        .tolist()
-    )
-
-    if not student_courses:
-        st.warning("لا توجد مواد مسجلة لهذا الطالب في ملف التسجيل.")
+    if not req_df.empty and "Event_Name" in req_df.columns:
+        req_ev = req_df[req_df["Event_Name"].astype(str).str.strip() == settings["event_name"]].copy()
     else:
-        existing_courses = []
-        if not req_df.empty:
-            sub = req_df[
-                (req_df["Student_ID"].apply(clean_id) == selected_id)
-                & (req_df["Event_Name"].astype(str).str.strip() == settings["event_name"])
-            ]
-            existing_courses = sub["Course"].astype(str).str.strip().tolist()
+        req_ev = pd.DataFrame()
 
-        if existing_courses:
-            st.info(f"مواد مسجلة مسبقاً: {', '.join(existing_courses)}")
-
-        st.write(f"**اختر المواد ({selected_name}) — الحد الأقصى {max_allowed}:**")
-        chosen_courses = []
-        for idx, course in enumerate(student_courses):
-            already_done = course in existing_courses
-            checked = st.checkbox(
-                f"{course}" + (" (مسجل مسبقاً)" if already_done else ""),
-                value=already_done,
-                disabled=already_done,
-                key=f"chk_{advisor_name}_{selected_id}_{idx}",
+    if not adv_df.empty:
+        total_per_adv = (
+            adv_df.assign(SID=adv_df["Student_ID"].apply(clean_id))
+            .groupby("Advisor_Name")["SID"]
+            .nunique()
+            .reset_index(name="إجمالي الطلاب")
+        )
+        if not req_ev.empty:
+            req_ev["SID"] = req_ev["Student_ID"].apply(clean_id)
+            done_st = req_ev.groupby("Advisor_Name")["SID"].nunique().reset_index(name="طلاب تم تسجيلهم")
+            done_cr = req_ev.groupby("Advisor_Name").size().reset_index(name="إجمالي المواد المسجلة")
+            summary = (
+                total_per_adv.merge(done_st, on="Advisor_Name", how="left")
+                .merge(done_cr, on="Advisor_Name", how="left")
+                .fillna(0)
             )
-            if checked and not already_done:
-                chosen_courses.append(course)
+            summary["طلاب تم تسجيلهم"] = summary["طلاب تم تسجيلهم"].astype(int)
+            summary["إجمالي المواد المسجلة"] = summary["إجمالي المواد المسجلة"].astype(int)
+        else:
+            summary = total_per_adv
+            summary["طلاب تم تسجيلهم"] = 0
+            summary["إجمالي المواد المسجلة"] = 0
+        st.dataframe(summary, use_container_width=True)
+    else:
+        st.info("لا توجد بيانات مرشدين بعد.")
 
-        notes = st.text_input("ملاحظات (اختياري):")
-
-        if st.button("Submit", type="primary"):
-            if not chosen_courses:
-                st.warning("اختر مادة جديدة واحدة على الأقل.")
-            elif len(set(existing_courses + chosen_courses)) > max_allowed:
-                st.error(f"تجاوزت الحد الأقصى المسموح ({max_allowed} مواد).")
-            else:
-                ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                new_rows = [
-                    [
-                        ts,
-                        settings["event_name"],
-                        advisor_name,
-                        selected_id,
-                        selected_name,
-                        c,
-                        notes.strip(),
-                    ]
-                    for c in chosen_courses
-                ]
-                append_sheet("Event_Requests", new_rows)
-                st.success("تم إرسال التسجيل بنجاح.")
-                st.rerun()
-
-    st.divider()
-    st.subheader("الطلبات المسجلة لهذا المرشد")
-    if not req_df.empty:
-        mine = req_df[
-            (req_df["Advisor_Name"].astype(str).str.strip() == advisor_name)
-            & (req_df["Event_Name"].astype(str).str.strip() == settings["event_name"])
-        ]
-        st.dataframe(mine, use_container_width=True)
-
-    # نقطة وصول خفية للأدمن في أسفل الصفحة (أو بإضافة ?admin=1 للرابط)
-    st.markdown('<div class="admin-secret-link"><a href="?admin=1">•</a></div>', unsafe_allow_html=True)
+with tab4:
+    req_df = load_df("Event_Requests")
+    if req_df.empty:
+        st.info("لا توجد طلبات مسجلة بعد.")
+    else:
+        req_ev = req_df[req_df["Event_Name"].astype(str).str.strip() == settings["event_name"]].copy()
+        st.dataframe(req_ev, use_container_width=True)
+        if not req_ev.empty:
+            courses_list = sorted(req_ev["Course"].dropna().astype(str).str.strip().unique().tolist())
+            col1, col2 = st.columns(2)
+            with col1:
+                sel_course = st.selectbox("اختر مادة:", courses_list)
+                if st.button("توليد PDF للمادة"):
+                    sub_c = req_ev[req_ev["Course"].astype(str).str.strip() == sel_course]
+                    pdf_data = build_course_pdf_bytes(settings["event_name"], sel_course, sub_c)
+                    safe_name = re.sub(r"[^\w\-]+", "_", sel_course)
+                    st.download_button(
+                        f"تحميل {safe_name}.pdf",
+                        data=pdf_data,
+                        file_name=f"{safe_name}.pdf",
+                        mime="application/pdf",
+                    )
+            with col2:
+                if st.button("توليد ZIP لكل المواد"):
+                    zip_buf = io.BytesIO()
+                    with zipfile.ZipFile(zip_buf, "w", zipfile.ZIP_DEFLATED) as zf:
+                        for c in courses_list:
+                            sub_c = req_ev[req_ev["Course"].astype(str).str.strip() == c]
+                            pdf_bytes = build_course_pdf_bytes(settings["event_name"], c, sub_c)
+                            safe_c = re.sub(r"[^\w\-]+", "_", c)
+                            zf.writestr(f"{safe_c}.pdf", pdf_bytes)
+                    st.download_button(
+                        "تحميل كل المواد (ZIP)",
+                        data=zip_buf.getvalue(),
+                        file_name=f"{re.sub(r'[^\w\-]+', '_', settings['event_name'])}_PDFs.zip",
+                        mime="application/zip",
+                    )
