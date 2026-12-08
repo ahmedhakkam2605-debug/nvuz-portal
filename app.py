@@ -24,6 +24,17 @@ def split_course_code_name(course_full: str):
     return "", course_full.strip()
 
 
+def _pick_col(df: pd.DataFrame, candidates: list, fallback_idx: int = None) -> str:
+    lower_map = {str(c).strip().lower(): c for c in df.columns}
+    for cand in candidates:
+        key = cand.strip().lower()
+        if key in lower_map:
+            return lower_map[key]
+    if fallback_idx is not None and 0 <= fallback_idx < len(df.columns):
+        return df.columns[fallback_idx]
+    return ""
+
+
 def call_sheet_api(action: str, sheet_name: str, rows=None) -> dict:
     url = str(st.secrets["apps_script_url"]).strip()
     token = str(st.secrets["apps_script_token"]).strip()
@@ -95,12 +106,18 @@ def parse_advisors_excel(uploaded_file) -> pd.DataFrame:
             break
 
     if header_row_idx is not None:
-        headers = [str(x).strip() if pd.notna(x) else f"col_{i}" for i, x in enumerate(raw_df.iloc[header_row_idx].tolist())]
+        headers = [
+            str(x).strip() if pd.notna(x) else f"col_{i}"
+            for i, x in enumerate(raw_df.iloc[header_row_idx].tolist())
+        ]
         df = raw_df.iloc[header_row_idx + 1:].copy()
         df.columns = headers
         code_col = next((c for c in df.columns if c.strip().lower() == "code"), None)
         name_col = next((c for c in df.columns if c.strip().lower() in ["student name", "name"]), None)
-        adv_col = next((c for c in df.columns if c.strip().lower() in ["academic guide", "advisor", "advisor_name"]), None)
+        adv_col = next(
+            (c for c in df.columns if c.strip().lower() in ["academic guide", "advisor", "advisor_name"]),
+            None,
+        )
         if code_col and name_col and adv_col:
             out = pd.DataFrame({
                 "Student_ID": df[code_col].apply(clean_id),
@@ -147,7 +164,10 @@ def parse_registration_excel(uploaded_file) -> pd.DataFrame:
         if header_idx is None or header_idx + 1 >= len(raw_df):
             continue
 
-        headers = [str(x).strip() if pd.notna(x) else f"col_{i}" for i, x in enumerate(raw_df.iloc[header_idx].tolist())]
+        headers = [
+            str(x).strip() if pd.notna(x) else f"col_{i}"
+            for i, x in enumerate(raw_df.iloc[header_idx].tolist())
+        ]
         data_df = raw_df.iloc[header_idx + 1:].copy()
         data_df.columns = headers
 
@@ -169,7 +189,16 @@ def parse_registration_excel(uploaded_file) -> pd.DataFrame:
 
 def build_course_pdf_bytes(event_title: str, course_full: str, students_df: pd.DataFrame) -> bytes:
     course_code, course_name = split_course_code_name(course_full)
-    students_sorted = students_df.sort_values(by="Student_ID").reset_index(drop=True)
+
+    id_col = _pick_col(students_df, ["Student_ID", "student_id", "Code", "code", "ID", "id"])
+    name_col = _pick_col(students_df, ["Student_Name", "student_name", "Student Name", "Name", "name"])
+
+    df_work = students_df.copy()
+    df_work["_sid"] = df_work[id_col].apply(clean_id) if id_col else ""
+    df_work["_sname"] = df_work[name_col].fillna("").astype(str).str.strip() if name_col else ""
+
+    df_work = df_work[df_work["_sid"] != ""].drop_duplicates(subset=["_sid", "_sname"])
+    students_sorted = df_work.sort_values(by="_sid").reset_index(drop=True)
     total_count = len(students_sorted)
 
     base_dir = os.path.dirname(os.path.abspath(__file__))
@@ -200,12 +229,11 @@ def build_course_pdf_bytes(event_title: str, course_full: str, students_df: pd.D
 
     rows_html = ""
     for idx, row in students_sorted.iterrows():
-        s_name = "" if pd.isna(row["Student_Name"]) else str(row["Student_Name"]).strip()
         rows_html += f"""
         <tr>
             <td>{idx + 1}</td>
-            <td>{clean_id(row['Student_ID'])}</td>
-            <td>{s_name}</td>
+            <td>{row['_sid']}</td>
+            <td>{row['_sname']}</td>
             <td></td>
         </tr>
         """
@@ -461,15 +489,25 @@ with tab4:
     if req_df.empty:
         st.info("لا توجد طلبات مسجلة بعد.")
     else:
-        req_ev = req_df[req_df["Event_Name"].astype(str).str.strip() == settings["event_name"]].copy()
+        ev_col = _pick_col(req_df, ["Event_Name", "event_name", "Event"])
+        crs_col = _pick_col(req_df, ["Course", "course"])
+
+        if ev_col:
+            req_ev = req_df[req_df[ev_col].astype(str).str.strip() == settings["event_name"]].copy()
+        else:
+            req_ev = req_df.copy()
+
         st.dataframe(req_ev, use_container_width=True)
-        if not req_ev.empty:
-            courses_list = sorted(req_ev["Course"].dropna().astype(str).str.strip().unique().tolist())
+
+        if not req_ev.empty and crs_col:
+            courses_list = sorted(
+                req_ev[crs_col].dropna().astype(str).str.strip().replace("", pd.NA).dropna().unique().tolist()
+            )
             col1, col2 = st.columns(2)
             with col1:
                 sel_course = st.selectbox("اختر مادة:", courses_list)
                 if st.button("توليد PDF للمادة"):
-                    sub_c = req_ev[req_ev["Course"].astype(str).str.strip() == sel_course]
+                    sub_c = req_ev[req_ev[crs_col].astype(str).str.strip() == sel_course]
                     pdf_data = build_course_pdf_bytes(settings["event_name"], sel_course, sub_c)
                     safe_name = re.sub(r"[^\w\-]+", "_", sel_course)
                     st.download_button(
@@ -483,7 +521,7 @@ with tab4:
                     zip_buf = io.BytesIO()
                     with zipfile.ZipFile(zip_buf, "w", zipfile.ZIP_DEFLATED) as zf:
                         for c in courses_list:
-                            sub_c = req_ev[req_ev["Course"].astype(str).str.strip() == c]
+                            sub_c = req_ev[req_ev[crs_col].astype(str).str.strip() == c]
                             pdf_bytes = build_course_pdf_bytes(settings["event_name"], c, sub_c)
                             safe_c = re.sub(r"[^\w\-]+", "_", c)
                             zf.writestr(f"{safe_c}.pdf", pdf_bytes)
