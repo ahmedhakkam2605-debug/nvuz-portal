@@ -10,7 +10,44 @@ import requests
 import streamlit as st
 from weasyprint import HTML
 
-st.set_page_config(page_title="بوابة تسجيل الفعاليات الأكاديمية", layout="wide")
+st.set_page_config(
+    page_title="بوابة التسجيل",
+    layout="wide",
+    initial_sidebar_state="collapsed",
+)
+
+# إخفاء شريط Streamlit العلوي وأيقونات Edit / Share / GitHub قدر الإمكان
+st.markdown(
+    """
+    <style>
+        #MainMenu {visibility: hidden;}
+        footer {visibility: hidden;}
+        header[data-testid="stHeader"] {display: none;}
+        div[data-testid="stToolbar"] {display: none;}
+        div[data-testid="stDecoration"] {display: none;}
+        div[data-testid="stStatusWidget"] {display: none;}
+        .viewerBadge_container__r5tak,
+        .styles_viewerBadge__1yB5_,
+        [data-testid="manage-app-button"] {
+            display: none !important;
+        }
+        .admin-secret-link {
+            margin-top: 40px;
+            text-align: center;
+            opacity: 0.22;
+            font-size: 12px;
+        }
+        .admin-secret-link a {
+            color: inherit;
+            text-decoration: none;
+        }
+        .admin-secret-link:hover {
+            opacity: 0.85;
+        }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
 
 
 def clean_id(val) -> str:
@@ -392,171 +429,47 @@ def build_course_pdf_bytes(event_title: str, course_full: str, students_df: pd.D
     return HTML(string=html_content, base_url=base_dir).write_pdf()
 
 
-if "logged_in" not in st.session_state:
-    st.session_state.logged_in = False
-    st.session_state.role = None
-    st.session_state.user = None
+if "admin_auth" not in st.session_state:
+    st.session_state.admin_auth = False
+
+query_params = st.query_params
+wants_admin = str(query_params.get("admin", "")).lower() in ("1", "true", "yes", "portal")
 
 settings = get_settings()
-st.title(f"🎓 {settings['event_name']}")
+st.title(settings["event_name"])
 
-if not st.session_state.logged_in:
-    st.subheader("تسجيل الدخول")
-    try:
-        passwords_df = load_df("Passwords")
-    except Exception:
-        passwords_df = pd.DataFrame(columns=["Advisor_Name", "Password"])
-
-    advisors_list = (
-        passwords_df["Advisor_Name"].dropna().astype(str).str.strip().unique().tolist()
-        if not passwords_df.empty and "Advisor_Name" in passwords_df.columns
-        else []
-    )
-    users_list = ["Admin"] + advisors_list
-
-    selected_user = st.selectbox("اختر الحساب:", users_list)
-    password_input = st.text_input("كلمة المرور:", type="password")
-
-    if st.button("دخول", type="primary"):
-        if selected_user == "Admin":
-            admin_secret = str(st.secrets["admin_password"])
-            if password_input == admin_secret or hash_val(password_input) == admin_secret:
-                st.session_state.logged_in = True
-                st.session_state.role = "Admin"
-                st.session_state.user = "Admin"
-                st.rerun()
-            else:
-                st.error("كلمة مرور الأدمن غير صحيحة.")
-        else:
-            row = passwords_df[passwords_df["Advisor_Name"].astype(str).str.strip() == selected_user]
-            if not row.empty:
-                stored_pw = str(row.iloc[0]["Password"]).strip()
-                if password_input == stored_pw or hash_val(password_input) == stored_pw:
-                    st.session_state.logged_in = True
-                    st.session_state.role = "Advisor"
-                    st.session_state.user = selected_user
+# ==========================================================
+# 1. بوابة الأدمن (مخفية - تفتح فقط عبر ?admin=1 أو الرابط السري)
+# ==========================================================
+if wants_admin:
+    if not st.session_state.admin_auth:
+        st.subheader("دخول الإدارة")
+        admin_pw = st.text_input("كلمة المرور:", type="password")
+        col_a, col_b = st.columns([1, 4])
+        with col_a:
+            if st.button("دخول", type="primary"):
+                secret_pw = str(st.secrets["admin_password"])
+                if admin_pw == secret_pw or hash_val(admin_pw) == secret_pw:
+                    st.session_state.admin_auth = True
                     st.rerun()
                 else:
                     st.error("كلمة المرور غير صحيحة.")
-            else:
-                st.error("الحساب غير موجود.")
-
-elif st.session_state.role == "Advisor":
-    advisor_name = st.session_state.user
-    st.sidebar.info(f"المرشد الأكاديمي:\n**{advisor_name}**")
-    st.sidebar.write(f"الـ Event: **{settings['event_name']}**")
-    if st.sidebar.button("تسجيل خروج"):
-        st.session_state.logged_in = False
-        st.session_state.role = None
-        st.session_state.user = None
-        st.rerun()
-
-    if settings.get("registration_status") != "Open":
-        st.warning("⛔ التسجيل مغلق حالياً من قِبل الإدارة.")
-        st.stop()
-
-    adv_df = load_df("Advisors_Data")
-    reg_df = load_df("Registrations_Data")
-    req_df = load_df("Event_Requests")
-    max_allowed = int(settings.get("max_courses_per_student", "5") or 5)
-
-    if adv_df.empty or reg_df.empty:
-        st.warning("لم يتم رفع البيانات الأساسية بعد من قِبل الأدمن.")
-        st.stop()
-
-    my_students = adv_df[adv_df["Advisor_Name"].astype(str).str.strip() == advisor_name].copy()
-    if my_students.empty:
-        st.info("لا يوجد طلاب مسندون إليك حالياً.")
-        st.stop()
-
-    my_students["SID"] = my_students["Student_ID"].apply(clean_id)
-    my_students["Label"] = (
-        my_students["SID"] + " - " + my_students["Student_Name"].astype(str).str.strip()
-    )
-
-    st.subheader(f"طلابك ({len(my_students)} طالب)")
-    selected_label = st.selectbox("اختر الطالب:", my_students["Label"].tolist())
-    selected_id = selected_label.split(" - ", 1)[0].strip()
-    selected_name = selected_label.split(" - ", 1)[1].strip()
-
-    student_courses = sorted(
-        reg_df[reg_df["Code"].apply(clean_id) == selected_id]["Course"]
-        .dropna()
-        .unique()
-        .tolist()
-    )
-
-    if not student_courses:
-        st.error("لا توجد مواد مسجلة لهذا الطالب في ملف التسجيل.")
-    else:
-        existing_courses = []
-        if not req_df.empty:
-            sub = req_df[
-                (req_df["Student_ID"].apply(clean_id) == selected_id)
-                & (req_df["Event_Name"].astype(str).str.strip() == settings["event_name"])
-            ]
-            existing_courses = sub["Course"].astype(str).str.strip().tolist()
-
-        if existing_courses:
-            st.info(f"مواد مسجلة مسبقاً للطالب في هذا الـ Event: {', '.join(existing_courses)}")
-
-        st.write(f"**اختر المواد للطالب ({selected_name}) — الحد الأقصى {max_allowed}:**")
-        chosen_courses = []
-        for idx, course in enumerate(student_courses):
-            already_done = course in existing_courses
-            checked = st.checkbox(
-                f"{course}" + (" (مسجل مسبقاً)" if already_done else ""),
-                value=already_done,
-                disabled=already_done,
-                key=f"chk_{advisor_name}_{selected_id}_{idx}",
-            )
-            if checked and not already_done:
-                chosen_courses.append(course)
-
-        notes = st.text_input("ملاحظات (اختياري):")
-
-        if st.button("حفظ الاختيارات", type="primary"):
-            if not chosen_courses:
-                st.warning("اختر مادة جديدة واحدة على الأقل.")
-            elif len(set(existing_courses + chosen_courses)) > max_allowed:
-                st.error(f"تجاوزت الحد الأقصى المسموح ({max_allowed} مواد) لهذا الطالب.")
-            else:
-                ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                new_rows = [
-                    [
-                        ts,
-                        settings["event_name"],
-                        advisor_name,
-                        selected_id,
-                        selected_name,
-                        c,
-                        notes.strip(),
-                    ]
-                    for c in chosen_courses
-                ]
-                append_sheet("Event_Requests", new_rows)
-                st.success(f"تم حفظ {len(new_rows)} مادة بنجاح.")
+        with col_b:
+            if st.button("العودة لصفحة التسجيل"):
+                st.query_params.clear()
                 st.rerun()
+        st.stop()
 
-    st.divider()
-    st.subheader("الطلبات المسجلة باسمك في هذا الـ Event")
-    if not req_df.empty:
-        mine = req_df[
-            (req_df["Advisor_Name"].astype(str).str.strip() == advisor_name)
-            & (req_df["Event_Name"].astype(str).str.strip() == settings["event_name"])
-        ]
-        st.dataframe(mine, use_container_width=True)
-
-elif st.session_state.role == "Admin":
-    st.sidebar.success("الدخول بصلاحية: Admin")
-    st.sidebar.write(f"الـ Event: **{settings['event_name']}**")
-    status_badge = "🟢 Open (مفتوح)" if settings["registration_status"] == "Open" else "🔴 Closed (مغلق)"
-    st.sidebar.write(f"الحالة: **{status_badge}**")
-    if st.sidebar.button("تسجيل خروج"):
-        st.session_state.logged_in = False
-        st.session_state.role = None
-        st.session_state.user = None
-        st.rerun()
+    # لوحة تحكم الأدمن بعد التحقق
+    top_bar_1, top_bar_2 = st.columns([5, 1])
+    with top_bar_1:
+        status_badge = "🟢 Open (مفتوح)" if settings["registration_status"] == "Open" else "🔴 Closed (مغلق)"
+        st.caption(f"لوحة التحكم | الحالة الحالية: {status_badge}")
+    with top_bar_2:
+        if st.button("خروج"):
+            st.session_state.admin_auth = False
+            st.query_params.clear()
+            st.rerun()
 
     tab1, tab2, tab3, tab4 = st.tabs([
         "⚙️ فتح/قفل التقديم والإعدادات",
@@ -588,32 +501,6 @@ elif st.session_state.role == "Admin":
             })
             st.success("تم حفظ الإعدادات وتحديث حالة التقديم.")
             st.rerun()
-
-        st.divider()
-        st.subheader("إضافة / تحديث كلمة مرور مرشد")
-        adv_n = st.text_input("اسم المرشد (مطابق للعمود C في ملف المرشدين):")
-        adv_p = st.text_input("كلمة المرور:", type="password")
-        if st.button("حفظ كلمة مرور المرشد"):
-            if adv_n.strip() and adv_p.strip():
-                pw_df = load_df("Passwords")
-                if pw_df.empty:
-                    pw_df = pd.DataFrame(columns=["Advisor_Name", "Password"])
-                pw_df["Advisor_Name"] = pw_df["Advisor_Name"].astype(str).str.strip()
-                mask = pw_df["Advisor_Name"] == adv_n.strip()
-                if mask.any():
-                    pw_df.loc[mask, "Password"] = adv_p.strip()
-                else:
-                    pw_df = pd.concat(
-                        [
-                            pw_df,
-                            pd.DataFrame([{"Advisor_Name": adv_n.strip(), "Password": adv_p.strip()}]),
-                        ],
-                        ignore_index=True,
-                    )
-                replace_sheet("Passwords", [pw_df.columns.tolist()] + pw_df.values.tolist())
-                st.success("تم الحفظ.")
-            else:
-                st.warning("أدخل اسم المرشد وكلمة المرور.")
 
     with tab2:
         st.subheader("رفع وتحديث ملفات الإكسيل")
@@ -735,3 +622,108 @@ elif st.session_state.role == "Admin":
                             file_name=f"{re.sub(r'[^\\w\\-]+', '_', settings['event_name'])}_PDFs.zip",
                             mime="application/zip",
                         )
+
+# ==========================================================
+# 2. الواجهة الأساسية للمرشدين (مباشرة بدون باسوورد)
+# ==========================================================
+else:
+    if settings.get("registration_status") != "Open":
+        st.warning("⛔ التسجيل مغلق حالياً.")
+        st.markdown('<div class="admin-secret-link"><a href="?admin=1">•</a></div>', unsafe_allow_html=True)
+        st.stop()
+
+    adv_df = load_df("Advisors_Data")
+    reg_df = load_df("Registrations_Data")
+    req_df = load_df("Event_Requests")
+    max_allowed = int(settings.get("max_courses_per_student", "5") or 5)
+
+    if adv_df.empty or reg_df.empty:
+        st.info("جاري تجهيز بيانات التسجيل.")
+        st.markdown('<div class="admin-secret-link"><a href="?admin=1">•</a></div>', unsafe_allow_html=True)
+        st.stop()
+
+    advisors_list = sorted(
+        adv_df["Advisor_Name"].dropna().astype(str).str.strip().unique().tolist()
+    )
+    advisor_name = st.selectbox("اختر اسم المرشد الأكاديمي:", advisors_list)
+
+    my_students = adv_df[adv_df["Advisor_Name"].astype(str).str.strip() == advisor_name].copy()
+    my_students["SID"] = my_students["Student_ID"].apply(clean_id)
+    my_students["Label"] = (
+        my_students["SID"] + " - " + my_students["Student_Name"].astype(str).str.strip()
+    )
+
+    selected_label = st.selectbox("اختر الطالب:", my_students["Label"].tolist())
+    selected_id = selected_label.split(" - ", 1)[0].strip()
+    selected_name = selected_label.split(" - ", 1)[1].strip()
+
+    student_courses = sorted(
+        reg_df[reg_df["Code"].apply(clean_id) == selected_id]["Course"]
+        .dropna()
+        .unique()
+        .tolist()
+    )
+
+    if not student_courses:
+        st.warning("لا توجد مواد مسجلة لهذا الطالب في ملف التسجيل.")
+    else:
+        existing_courses = []
+        if not req_df.empty:
+            sub = req_df[
+                (req_df["Student_ID"].apply(clean_id) == selected_id)
+                & (req_df["Event_Name"].astype(str).str.strip() == settings["event_name"])
+            ]
+            existing_courses = sub["Course"].astype(str).str.strip().tolist()
+
+        if existing_courses:
+            st.info(f"مواد مسجلة مسبقاً: {', '.join(existing_courses)}")
+
+        st.write(f"**اختر المواد ({selected_name}) — الحد الأقصى {max_allowed}:**")
+        chosen_courses = []
+        for idx, course in enumerate(student_courses):
+            already_done = course in existing_courses
+            checked = st.checkbox(
+                f"{course}" + (" (مسجل مسبقاً)" if already_done else ""),
+                value=already_done,
+                disabled=already_done,
+                key=f"chk_{advisor_name}_{selected_id}_{idx}",
+            )
+            if checked and not already_done:
+                chosen_courses.append(course)
+
+        notes = st.text_input("ملاحظات (اختياري):")
+
+        if st.button("Submit", type="primary"):
+            if not chosen_courses:
+                st.warning("اختر مادة جديدة واحدة على الأقل.")
+            elif len(set(existing_courses + chosen_courses)) > max_allowed:
+                st.error(f"تجاوزت الحد الأقصى المسموح ({max_allowed} مواد).")
+            else:
+                ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                new_rows = [
+                    [
+                        ts,
+                        settings["event_name"],
+                        advisor_name,
+                        selected_id,
+                        selected_name,
+                        c,
+                        notes.strip(),
+                    ]
+                    for c in chosen_courses
+                ]
+                append_sheet("Event_Requests", new_rows)
+                st.success("تم إرسال التسجيل بنجاح.")
+                st.rerun()
+
+    st.divider()
+    st.subheader("الطلبات المسجلة لهذا المرشد")
+    if not req_df.empty:
+        mine = req_df[
+            (req_df["Advisor_Name"].astype(str).str.strip() == advisor_name)
+            & (req_df["Event_Name"].astype(str).str.strip() == settings["event_name"])
+        ]
+        st.dataframe(mine, use_container_width=True)
+
+    # نقطة وصول خفية للأدمن في أسفل الصفحة (أو بإضافة ?admin=1 للرابط)
+    st.markdown('<div class="admin-secret-link"><a href="?admin=1">•</a></div>', unsafe_allow_html=True)
