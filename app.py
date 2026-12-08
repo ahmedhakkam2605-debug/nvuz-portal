@@ -82,6 +82,50 @@ def save_settings(settings_dict: dict):
     replace_sheet("Settings", rows)
 
 
+def parse_advisors_excel(uploaded_file) -> pd.DataFrame:
+    xls = pd.ExcelFile(uploaded_file)
+    first_sheet = xls.sheet_names[0]
+    raw_df = pd.read_excel(uploaded_file, sheet_name=first_sheet, header=None)
+
+    header_row_idx = None
+    for idx in range(min(10, len(raw_df))):
+        row_vals = [str(x).strip().lower() for x in raw_df.iloc[idx].tolist() if pd.notna(x)]
+        if "code" in row_vals and ("academic guide" in row_vals or "advisor" in row_vals):
+            header_row_idx = idx
+            break
+
+    if header_row_idx is not None:
+        headers = [str(x).strip() if pd.notna(x) else f"col_{i}" for i, x in enumerate(raw_df.iloc[header_row_idx].tolist())]
+        df = raw_df.iloc[header_row_idx + 1:].copy()
+        df.columns = headers
+        code_col = next((c for c in df.columns if c.strip().lower() == "code"), None)
+        name_col = next((c for c in df.columns if c.strip().lower() in ["student name", "name"]), None)
+        adv_col = next((c for c in df.columns if c.strip().lower() in ["academic guide", "advisor", "advisor_name"]), None)
+        if code_col and name_col and adv_col:
+            out = pd.DataFrame({
+                "Student_ID": df[code_col].apply(clean_id),
+                "Student_Name": df[name_col].fillna("").astype(str).str.strip(),
+                "Advisor_Name": df[adv_col].fillna("").astype(str).str.strip(),
+            })
+        else:
+            out = pd.DataFrame(columns=["Student_ID", "Student_Name", "Advisor_Name"])
+    else:
+        df = raw_df.dropna(how="all")
+        out = pd.DataFrame({
+            "Student_ID": df.iloc[:, 1].apply(clean_id),
+            "Student_Name": df.iloc[:, 2].fillna("").astype(str).str.strip(),
+            "Advisor_Name": df.iloc[:, 6].fillna("").astype(str).str.strip() if df.shape[1] > 6 else "",
+        })
+
+    out = out[
+        (out["Student_ID"] != "")
+        & (out["Advisor_Name"] != "")
+        & (out["Student_ID"].str.lower() != "code")
+        & (out["Advisor_Name"].str.lower() != "academic guide")
+    ].drop_duplicates().fillna("")
+    return out
+
+
 def parse_registration_excel(uploaded_file) -> pd.DataFrame:
     xls = pd.ExcelFile(uploaded_file)
     all_records = []
@@ -91,20 +135,36 @@ def parse_registration_excel(uploaded_file) -> pd.DataFrame:
             continue
         course_val = raw_df.iloc[0, 0]
         course_title = "" if pd.isna(course_val) else str(course_val).strip()
-        headers = raw_df.iloc[2].tolist()
-        data_df = raw_df.iloc[3:].copy()
+        if not course_title:
+            continue
+
+        header_idx = None
+        for idx in range(min(8, len(raw_df))):
+            row_vals = [str(x).strip().lower() for x in raw_df.iloc[idx].tolist() if pd.notna(x)]
+            if "code" in row_vals and ("student name" in row_vals or "name" in row_vals):
+                header_idx = idx
+                break
+        if header_idx is None or header_idx + 1 >= len(raw_df):
+            continue
+
+        headers = [str(x).strip() if pd.notna(x) else f"col_{i}" for i, x in enumerate(raw_df.iloc[header_idx].tolist())]
+        data_df = raw_df.iloc[header_idx + 1:].copy()
         data_df.columns = headers
-        if "Code" in data_df.columns and "Student Name" in data_df.columns:
-            data_df = data_df.dropna(subset=["Code"])
-            data_df["Code"] = data_df["Code"].apply(clean_id)
-            data_df["Student Name"] = data_df["Student Name"].fillna("").astype(str).str.strip()
-            data_df["Course"] = course_title
-            data_df = data_df[data_df["Code"] != ""]
-            all_records.append(data_df[["Code", "Student Name", "Course"]])
+
+        code_col = next((c for c in data_df.columns if c.strip().lower() == "code"), None)
+        name_col = next((c for c in data_df.columns if c.strip().lower() in ["student name", "name"]), None)
+        if code_col and name_col:
+            sub = pd.DataFrame({
+                "Code": data_df[code_col].apply(clean_id),
+                "Student Name": data_df[name_col].fillna("").astype(str).str.strip(),
+                "Course": course_title,
+            })
+            sub = sub[(sub["Code"] != "") & (sub["Code"].str.lower() != "code")]
+            all_records.append(sub)
+
     if not all_records:
         return pd.DataFrame(columns=["Code", "Student Name", "Course"])
-    combined = pd.concat(all_records, ignore_index=True).drop_duplicates().fillna("")
-    return combined
+    return pd.concat(all_records, ignore_index=True).drop_duplicates().fillna("")
 
 
 def build_course_pdf_bytes(event_title: str, course_full: str, students_df: pd.DataFrame) -> bytes:
@@ -350,20 +410,14 @@ with tab2:
         if reg_file and st.button("تحديث المواد"):
             df_reg = parse_registration_excel(reg_file)
             if not df_reg.empty:
-                df_reg = df_reg.fillna("")
                 replace_sheet("Registrations_Data", [df_reg.columns.tolist()] + df_reg.values.tolist())
             st.success(f"تم تحديث {len(df_reg)} سجل.")
 
     with c2:
-        st.markdown("**ملف المرشدين (.xlsx) — ID | Name | Advisor**")
+        st.markdown("**ملف المرشدين (.xlsx) — Code | Student Name | Academic Guide**")
         adv_file = st.file_uploader("اختر الملف", type=["xlsx"], key="adv_up")
         if adv_file and st.button("تحديث المرشدين"):
-            df_adv = pd.read_excel(adv_file).iloc[:, :3].dropna(how="all")
-            df_adv.columns = ["Student_ID", "Student_Name", "Advisor_Name"]
-            df_adv["Student_ID"] = df_adv["Student_ID"].apply(clean_id)
-            df_adv["Student_Name"] = df_adv["Student_Name"].fillna("").astype(str).str.strip()
-            df_adv["Advisor_Name"] = df_adv["Advisor_Name"].fillna("").astype(str).str.strip()
-            df_adv = df_adv[(df_adv["Student_ID"] != "") & (df_adv["Advisor_Name"] != "")].fillna("")
+            df_adv = parse_advisors_excel(adv_file)
             if not df_adv.empty:
                 replace_sheet("Advisors_Data", [df_adv.columns.tolist()] + df_adv.values.tolist())
             st.success(f"تم تحديث {len(df_adv)} سجل.")
