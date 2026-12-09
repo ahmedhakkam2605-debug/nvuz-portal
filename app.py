@@ -1,3 +1,4 @@
+import html
 import io
 import os
 import re
@@ -26,6 +27,12 @@ def split_course_code_name(course_full: str):
         parts = course_full.split("|", 1)
         return parts[0].strip(), parts[1].strip()
     return "", course_full.strip()
+
+
+def is_grievance_event(event_title: str) -> bool:
+    t = str(event_title or "").strip().lower()
+    keywords = ["تظلم", "تظلمات", "appeal", "grievance", "recheck", "re-check"]
+    return any(k in t for k in keywords)
 
 
 def _pick_col(df: pd.DataFrame, candidates: list, fallback_idx: int = None) -> str:
@@ -194,6 +201,7 @@ def parse_registration_excel(uploaded_file) -> pd.DataFrame:
 
 def build_course_pdf_bytes(event_title: str, course_full: str, students_df: pd.DataFrame) -> bytes:
     course_code, course_name = split_course_code_name(course_full)
+    course_display = f"{course_code} - {course_name}".strip(" -") if (course_code or course_name) else course_full.strip()
 
     id_col = _pick_col(students_df, ["Student_ID", "student_id", "Code", "code", "ID", "id"])
     name_col = _pick_col(students_df, ["Student_Name", "student_name", "Student Name", "Name", "name"])
@@ -232,106 +240,69 @@ def build_course_pdf_bytes(event_title: str, course_full: str, students_df: pd.D
             "Faculty of Oral and Dental Medicine<br>كلية طب الفم والأسنان</div>"
         )
 
+    grievance_mode = is_grievance_event(event_title)
+
     rows_html = ""
     for idx, row in students_sorted.iterrows():
+        sid_esc = html.escape(row["_sid"])
+        sname_esc = html.escape(row["_sname"])
         rows_html += f"""
         <tr>
             <td>{idx + 1}</td>
-            <td>{row['_sid']}</td>
-            <td>{row['_sname']}</td>
+            <td>{sid_esc}</td>
+            <td>{sname_esc}</td>
             <td></td>
         </tr>
         """
 
-    html_content = f"""<!DOCTYPE html>
-<html lang="ar" dir="rtl">
-<head>
-<meta charset="UTF-8">
-<style>
-  *, *::before, *::after {{ box-sizing: border-box; }}
-  @page {{
-    size: A4;
-    margin: 12mm 12mm;
-    background-color: #ffffff;
-  }}
-  body {{
-    margin: 0;
-    padding: 0;
-    font-family: 'Noto Sans Arabic', 'Noto Naskh Arabic', Arial, sans-serif;
-    color: #111111;
-    background-color: #ffffff;
-    font-size: 10.5pt;
-    line-height: 1.45;
-  }}
-  .top-header {{ display: table; width: 100%; margin-bottom: 6px; }}
-  .top-right {{ display: table-cell; width: 25%; text-align: right; vertical-align: middle; }}
-  .top-center {{ display: table-cell; width: 35%; text-align: center; vertical-align: middle; }}
-  .top-left {{ display: table-cell; width: 40%; text-align: left; vertical-align: middle; }}
-  .event-title {{
-    text-align: center;
-    font-family: 'Noto Kufi Arabic', 'Noto Sans Arabic', sans-serif;
-    font-size: 13.5pt;
-    font-weight: bold;
-    margin: 6px 0 10px 0;
-  }}
-  table.meta-table {{ width: 100%; border-collapse: collapse; margin-bottom: 10px; direction: ltr; }}
-  table.meta-table td {{ border: 1px solid #1a1a1a; padding: 6px 8px; text-align: center; font-size: 10pt; }}
-  table.meta-table td.label-cell {{ font-weight: bold; width: 15%; background-color: #f3f4f6; }}
-  table.meta-table td.val-cell {{ width: 35%; font-weight: bold; }}
-  .sub-bar {{
-    display: table; width: 100%; margin: 8px 0;
-    font-family: 'Noto Kufi Arabic', 'Noto Sans Arabic', sans-serif; font-weight: bold; font-size: 9.5pt;
-  }}
-  .sub-bar-right {{ display: table-cell; text-align: right; width: 55%; }}
-  .sub-bar-left {{ display: table-cell; text-align: left; width: 45%; }}
-  table.students-table {{ width: 100%; border-collapse: collapse; margin-bottom: 10px; }}
-  table.students-table th, table.students-table td {{
-    border: 1px solid #1a1a1a; padding: 6px 8px; text-align: center; font-size: 10pt;
-  }}
-  table.students-table th {{
-    font-family: 'Noto Kufi Arabic', 'Noto Sans Arabic', sans-serif;
-    background-color: #eceff1; font-weight: bold; font-size: 9.5pt;
-  }}
-  tr {{ page-break-inside: avoid; }}
-  .counts-bar {{
-    display: table; width: 100%; margin: 8px 0;
-    font-family: 'Noto Kufi Arabic', 'Noto Sans Arabic', sans-serif; font-weight: bold; font-size: 9.5pt;
-  }}
-  .counts-right {{ display: table-cell; text-align: right; width: 50%; }}
-  .counts-left {{ display: table-cell; text-align: left; width: 50%; }}
-  table.absence-table {{ width: 100%; border-collapse: collapse; margin-bottom: 16px; }}
-  table.absence-table th, table.absence-table td {{
-    border: 1px solid #1a1a1a; padding: 5px 6px; text-align: center; font-size: 9.5pt; height: 24px;
-  }}
-  table.absence-table th {{
-    font-family: 'Noto Kufi Arabic', 'Noto Sans Arabic', sans-serif;
-    background-color: #eceff1; font-weight: bold;
-  }}
-  .sig-footer {{
-    display: table; width: 100%; margin-top: 16px;
-    font-family: 'Noto Kufi Arabic', 'Noto Sans Arabic', sans-serif; font-weight: bold; font-size: 10.5pt;
-  }}
-  .sig-right {{ display: table-cell; text-align: center; width: 50%; }}
-  .sig-left {{ display: table-cell; text-align: center; width: 50%; }}
-</style>
-</head>
-<body>
+    if grievance_mode:
+        grievance_heading = html.escape(f"تظلمات مادة {course_display}".strip())
+        body_inner = f"""
   <div class="top-header">
     <div class="top-right">{right_logo_html}</div>
     <div class="top-center"></div>
     <div class="top-left">{left_logo_html}</div>
   </div>
-  <div class="event-title">{event_title}</div>
+  <div class="event-title">{grievance_heading}</div>
+  <table class="students-table">
+    <thead>
+      <tr>
+        <th style="width: 8%;">#</th>
+        <th style="width: 17%;">ID</th>
+        <th style="width: 47%;">اسم الطالب</th>
+        <th style="width: 28%;">التوقيع</th>
+      </tr>
+    </thead>
+    <tbody>
+      {rows_html}
+    </tbody>
+  </table>
+  <div class="sig-footer-single">
+    <div>توقيع أستاذ المقرر</div>
+    <div class="sig-line">الاسم والتوقيع</div>
+  </div>
+"""
+    else:
+        event_esc = html.escape(event_title)
+        cname_esc = html.escape(course_name)
+        ccode_esc = html.escape(course_code)
+        body_inner = f"""
+  <div class="top-header">
+    <div class="top-right">{right_logo_html}</div>
+    <div class="top-center"></div>
+    <div class="top-left">{left_logo_html}</div>
+  </div>
+  <div class="event-title">{event_esc}</div>
   <table class="meta-table">
     <tr>
       <td class="label-cell">Subject</td>
-      <td class="val-cell">{course_name}</td>
+      <td class="val-cell">{cname_esc}</td>
       <td class="label-cell">Date</td>
       <td class="val-cell"></td>
     </tr>
     <tr>
       <td class="label-cell">Code</td>
-      <td class="val-cell">{course_code}</td>
+      <td class="val-cell">{ccode_esc}</td>
       <td class="label-cell">Time</td>
       <td class="val-cell"></td>
     </tr>
@@ -379,6 +350,98 @@ def build_course_pdf_bytes(event_title: str, course_full: str, students_df: pd.D
     <div class="sig-right">توقيع مراقب اللجنة</div>
     <div class="sig-left">توقيع أستاذ المقرر</div>
   </div>
+"""
+
+    html_content = f"""<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<style>
+  *, *::before, *::after {{ box-sizing: border-box; }}
+  @page {{
+    size: A4;
+    margin: 12mm 12mm;
+    background-color: #ffffff;
+  }}
+  body {{
+    margin: 0;
+    padding: 0;
+    font-family: 'Noto Sans Arabic', 'Noto Naskh Arabic', Arial, sans-serif;
+    color: #111111;
+    background-color: #ffffff;
+    font-size: 10.5pt;
+    line-height: 1.45;
+  }}
+  .top-header {{ display: table; width: 100%; margin-bottom: 6px; }}
+  .top-right {{ display: table-cell; width: 25%; text-align: right; vertical-align: middle; }}
+  .top-center {{ display: table-cell; width: 35%; text-align: center; vertical-align: middle; }}
+  .top-left {{ display: table-cell; width: 40%; text-align: left; vertical-align: middle; }}
+  .event-title {{
+    text-align: center;
+    font-family: 'Noto Kufi Arabic', 'Noto Sans Arabic', sans-serif;
+    font-size: 13.5pt;
+    font-weight: bold;
+    margin: 8px 0 12px 0;
+  }}
+  table.meta-table {{ width: 100%; border-collapse: collapse; margin-bottom: 10px; direction: ltr; }}
+  table.meta-table td {{ border: 1px solid #1a1a1a; padding: 6px 8px; text-align: center; font-size: 10pt; }}
+  table.meta-table td.label-cell {{ font-weight: bold; width: 15%; background-color: #f3f4f6; }}
+  table.meta-table td.val-cell {{ width: 35%; font-weight: bold; }}
+  .sub-bar {{
+    display: table; width: 100%; margin: 8px 0;
+    font-family: 'Noto Kufi Arabic', 'Noto Sans Arabic', sans-serif; font-weight: bold; font-size: 9.5pt;
+  }}
+  .sub-bar-right {{ display: table-cell; text-align: right; width: 55%; }}
+  .sub-bar-left {{ display: table-cell; text-align: left; width: 45%; }}
+  table.students-table {{ width: 100%; border-collapse: collapse; margin-bottom: 14px; }}
+  table.students-table th, table.students-table td {{
+    border: 1px solid #1a1a1a; padding: 6px 8px; text-align: center; font-size: 10pt;
+  }}
+  table.students-table th {{
+    font-family: 'Noto Kufi Arabic', 'Noto Sans Arabic', sans-serif;
+    background-color: #eceff1; font-weight: bold; font-size: 9.5pt;
+  }}
+  tr {{ page-break-inside: avoid; }}
+  .counts-bar {{
+    display: table; width: 100%; margin: 8px 0;
+    font-family: 'Noto Kufi Arabic', 'Noto Sans Arabic', sans-serif; font-weight: bold; font-size: 9.5pt;
+  }}
+  .counts-right {{ display: table-cell; text-align: right; width: 50%; }}
+  .counts-left {{ display: table-cell; text-align: left; width: 50%; }}
+  table.absence-table {{ width: 100%; border-collapse: collapse; margin-bottom: 16px; }}
+  table.absence-table th, table.absence-table td {{
+    border: 1px solid #1a1a1a; padding: 5px 6px; text-align: center; font-size: 9.5pt; height: 24px;
+  }}
+  table.absence-table th {{
+    font-family: 'Noto Kufi Arabic', 'Noto Sans Arabic', sans-serif;
+    background-color: #eceff1; font-weight: bold;
+  }}
+  .sig-footer {{
+    display: table; width: 100%; margin-top: 16px;
+    font-family: 'Noto Kufi Arabic', 'Noto Sans Arabic', sans-serif; font-weight: bold; font-size: 10.5pt;
+  }}
+  .sig-right {{ display: table-cell; text-align: center; width: 50%; }}
+  .sig-left {{ display: table-cell; text-align: center; width: 50%; }}
+  .sig-footer-single {{
+    width: 45%;
+    margin: 22px auto 0 0;
+    text-align: center;
+    font-family: 'Noto Kufi Arabic', 'Noto Sans Arabic', sans-serif;
+    font-weight: bold;
+    font-size: 10.5pt;
+    page-break-inside: avoid;
+  }}
+  .sig-line {{
+    margin-top: 24px;
+    border-top: 1px dashed #333333;
+    padding-top: 6px;
+    font-size: 9.5pt;
+    font-weight: normal;
+  }}
+</style>
+</head>
+<body>
+{body_inner}
 </body>
 </html>"""
     return HTML(string=html_content, base_url=base_dir).write_pdf()
