@@ -9,6 +9,10 @@ from weasyprint import HTML
 
 st.set_page_config(page_title="إدارة الكشوفات", layout="wide")
 
+DEFAULT_ACK_NOTE = (
+    "تمت مراجعة المقررات المسجلة أعلاه وتوقيع الطلاب بالعلم والموافقة على التسجيل."
+)
+
 
 def clean_id(val) -> str:
     if val is None or pd.isna(val):
@@ -73,6 +77,7 @@ def get_settings() -> dict:
         "event_name": "Makeup Exam - Fall 2026",
         "registration_status": "Open",
         "max_courses_per_student": "5",
+        "acknowledgment_note": DEFAULT_ACK_NOTE,
     }
     try:
         df = load_df("Settings")
@@ -192,10 +197,12 @@ def build_course_pdf_bytes(event_title: str, course_full: str, students_df: pd.D
 
     id_col = _pick_col(students_df, ["Student_ID", "student_id", "Code", "code", "ID", "id"])
     name_col = _pick_col(students_df, ["Student_Name", "student_name", "Student Name", "Name", "name"])
+    adv_col = _pick_col(students_df, ["Advisor_Name", "advisor_name", "Advisor", "Academic Guide"])
 
     df_work = students_df.copy()
     df_work["_sid"] = df_work[id_col].apply(clean_id) if id_col else ""
     df_work["_sname"] = df_work[name_col].fillna("").astype(str).str.strip() if name_col else ""
+    df_work["_sadv"] = df_work[adv_col].fillna("").astype(str).str.strip() if adv_col else ""
 
     df_work = df_work[df_work["_sid"] != ""].drop_duplicates(subset=["_sid", "_sname"])
     students_sorted = df_work.sort_values(by="_sid").reset_index(drop=True)
@@ -234,6 +241,7 @@ def build_course_pdf_bytes(event_title: str, course_full: str, students_df: pd.D
             <td>{idx + 1}</td>
             <td>{row['_sid']}</td>
             <td>{row['_sname']}</td>
+            <td>{row['_sadv']}</td>
             <td></td>
         </tr>
         """
@@ -344,10 +352,11 @@ def build_course_pdf_bytes(event_title: str, course_full: str, students_df: pd.D
   <table class="students-table">
     <thead>
       <tr>
-        <th style="width: 7%;">#</th>
-        <th style="width: 18%;">ID</th>
-        <th style="width: 40%;">اسم الطالب</th>
-        <th style="width: 35%;">التوقيع كتابياً</th>
+        <th style="width: 6%;">#</th>
+        <th style="width: 15%;">ID</th>
+        <th style="width: 31%;">اسم الطالب</th>
+        <th style="width: 24%;">المرشد الأكاديمي</th>
+        <th style="width: 24%;">التوقيع كتابياً</th>
       </tr>
     </thead>
     <tbody>
@@ -404,11 +413,11 @@ tab1, tab2, tab3, tab4 = st.tabs([
     "⚙️ الإعدادات والتقديم",
     "📤 رفع الإكسيل",
     "📊 متابعة المرشدين",
-    "🖨️ تصدير PDF",
+    "🖨️ تصدير PDF و Excel",
 ])
 
 with tab1:
-    new_event = st.text_input("اسم الـ Event:", value=settings["event_name"])
+    new_event = st.text_input("اسم الـ Event / نوع الطلب:", value=settings["event_name"])
     new_status = st.radio(
         "حالة التقديم للمرشدين:",
         ["Open", "Closed"],
@@ -421,13 +430,19 @@ with tab1:
         max_value=20,
         value=int(settings.get("max_courses_per_student", "5") or 5),
     )
+    new_ack = st.text_area(
+        "نص الإقرار / الملاحظات في تقرير المرشدين (PDF):",
+        value=settings.get("acknowledgment_note", DEFAULT_ACK_NOTE),
+        height=110,
+    )
     if st.button("حفظ الإعدادات", type="primary"):
-        save_settings({
-            "event_name": new_event.strip(),
-            "registration_status": new_status,
-            "max_courses_per_student": str(new_max),
-        })
-        st.success("تم حفظ الإعدادات.")
+        updated_settings = dict(settings)
+        updated_settings["event_name"] = new_event.strip()
+        updated_settings["registration_status"] = new_status
+        updated_settings["max_courses_per_student"] = str(new_max)
+        updated_settings["acknowledgment_note"] = new_ack.strip()
+        save_settings(updated_settings)
+        st.success("تم حفظ الإعدادات ونص التقرير في Google Sheets.")
         st.rerun()
 
 with tab2:
@@ -498,6 +513,30 @@ with tab4:
             req_ev = req_df.copy()
 
         st.dataframe(req_ev, use_container_width=True)
+
+        if not req_ev.empty:
+            safe_ev = re.sub(r"[^\w\-]+", "_", settings["event_name"])
+            ex_c1, ex_c2 = st.columns(2)
+            with ex_c1:
+                excel_buf = io.BytesIO()
+                with pd.ExcelWriter(excel_buf, engine="openpyxl") as writer:
+                    req_ev.to_excel(writer, index=False, sheet_name="Requests")
+                st.download_button(
+                    "📥 تحميل ملف Excel كامل (شامل اسم المرشد)",
+                    data=excel_buf.getvalue(),
+                    file_name=f"{safe_ev}_Requests.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                )
+            with ex_c2:
+                csv_bytes = req_ev.to_csv(index=False).encode("utf-8-sig")
+                st.download_button(
+                    "📥 تحميل ملف CSV كامل (شامل اسم المرشد)",
+                    data=csv_bytes,
+                    file_name=f"{safe_ev}_Requests.csv",
+                    mime="text/csv",
+                )
+
+            st.divider()
 
         if not req_ev.empty and crs_col:
             courses_list = sorted(
