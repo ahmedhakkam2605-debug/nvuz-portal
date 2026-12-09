@@ -197,12 +197,10 @@ def build_course_pdf_bytes(event_title: str, course_full: str, students_df: pd.D
 
     id_col = _pick_col(students_df, ["Student_ID", "student_id", "Code", "code", "ID", "id"])
     name_col = _pick_col(students_df, ["Student_Name", "student_name", "Student Name", "Name", "name"])
-    adv_col = _pick_col(students_df, ["Advisor_Name", "advisor_name", "Advisor", "Academic Guide"])
 
     df_work = students_df.copy()
     df_work["_sid"] = df_work[id_col].apply(clean_id) if id_col else ""
     df_work["_sname"] = df_work[name_col].fillna("").astype(str).str.strip() if name_col else ""
-    df_work["_sadv"] = df_work[adv_col].fillna("").astype(str).str.strip() if adv_col else ""
 
     df_work = df_work[df_work["_sid"] != ""].drop_duplicates(subset=["_sid", "_sname"])
     students_sorted = df_work.sort_values(by="_sid").reset_index(drop=True)
@@ -241,7 +239,6 @@ def build_course_pdf_bytes(event_title: str, course_full: str, students_df: pd.D
             <td>{idx + 1}</td>
             <td>{row['_sid']}</td>
             <td>{row['_sname']}</td>
-            <td>{row['_sadv']}</td>
             <td></td>
         </tr>
         """
@@ -352,11 +349,10 @@ def build_course_pdf_bytes(event_title: str, course_full: str, students_df: pd.D
   <table class="students-table">
     <thead>
       <tr>
-        <th style="width: 6%;">#</th>
-        <th style="width: 15%;">ID</th>
-        <th style="width: 31%;">اسم الطالب</th>
-        <th style="width: 24%;">المرشد الأكاديمي</th>
-        <th style="width: 24%;">التوقيع كتابياً</th>
+        <th style="width: 7%;">#</th>
+        <th style="width: 16%;">ID</th>
+        <th style="width: 45%;">اسم الطالب</th>
+        <th style="width: 32%;">التوقيع كتابياً</th>
       </tr>
     </thead>
     <tbody>
