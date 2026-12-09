@@ -29,12 +29,6 @@ def split_course_code_name(course_full: str):
     return "", course_full.strip()
 
 
-def is_grievance_event(event_title: str) -> bool:
-    t = str(event_title or "").strip().lower()
-    keywords = ["تظلم", "تظلمات", "appeal", "grievance", "recheck", "re-check"]
-    return any(k in t for k in keywords)
-
-
 def _pick_col(df: pd.DataFrame, candidates: list, fallback_idx: int = None) -> str:
     lower_map = {str(c).strip().lower(): c for c in df.columns}
     for cand in candidates:
@@ -199,9 +193,18 @@ def parse_registration_excel(uploaded_file) -> pd.DataFrame:
     return pd.concat(all_records, ignore_index=True).drop_duplicates().fillna("")
 
 
-def build_course_pdf_bytes(event_title: str, course_full: str, students_df: pd.DataFrame) -> bytes:
+def build_course_pdf_bytes(
+    event_title: str,
+    course_full: str,
+    students_df: pd.DataFrame,
+    export_mode: str = "قايمة (لجنة امتحانية)",
+) -> bytes:
     course_code, course_name = split_course_code_name(course_full)
-    course_display = f"{course_code} - {course_name}".strip(" -") if (course_code or course_name) else course_full.strip()
+    course_display = (
+        f"{course_code} - {course_name}".strip(" -")
+        if (course_code or course_name)
+        else course_full.strip()
+    )
 
     id_col = _pick_col(students_df, ["Student_ID", "student_id", "Code", "code", "ID", "id"])
     name_col = _pick_col(students_df, ["Student_Name", "student_name", "Student Name", "Name", "name"])
@@ -240,7 +243,7 @@ def build_course_pdf_bytes(event_title: str, course_full: str, students_df: pd.D
             "Faculty of Oral and Dental Medicine<br>كلية طب الفم والأسنان</div>"
         )
 
-    grievance_mode = is_grievance_event(event_title)
+    is_grievance = export_mode.strip().startswith("تظلم")
 
     rows_html = ""
     for idx, row in students_sorted.iterrows():
@@ -255,7 +258,7 @@ def build_course_pdf_bytes(event_title: str, course_full: str, students_df: pd.D
         </tr>
         """
 
-    if grievance_mode:
+    if is_grievance:
         grievance_heading = html.escape(f"تظلمات مادة {course_display}".strip())
         body_inner = f"""
   <div class="top-header">
@@ -598,6 +601,14 @@ with tab4:
             st.divider()
 
         if not req_ev.empty and crs_col:
+            st.markdown("### 📄 تصدير كشوفات PDF")
+            pdf_mode = st.radio(
+                "هل الكشف المطلوب تصديره **تظلم** أم **قايمة (لجنة امتحانية)**؟",
+                ["قايمة (لجنة امتحانية)", "تظلم"],
+                horizontal=True,
+                key="pdf_export_mode",
+            )
+
             courses_list = sorted(
                 req_ev[crs_col].dropna().astype(str).str.strip().replace("", pd.NA).dropna().unique().tolist()
             )
@@ -606,7 +617,9 @@ with tab4:
                 sel_course = st.selectbox("اختر مادة:", courses_list)
                 if st.button("توليد PDF للمادة"):
                     sub_c = req_ev[req_ev[crs_col].astype(str).str.strip() == sel_course]
-                    pdf_data = build_course_pdf_bytes(settings["event_name"], sel_course, sub_c)
+                    pdf_data = build_course_pdf_bytes(
+                        settings["event_name"], sel_course, sub_c, export_mode=pdf_mode
+                    )
                     safe_name = re.sub(r"[^\w\-]+", "_", sel_course)
                     st.download_button(
                         f"تحميل {safe_name}.pdf",
@@ -620,7 +633,9 @@ with tab4:
                     with zipfile.ZipFile(zip_buf, "w", zipfile.ZIP_DEFLATED) as zf:
                         for c in courses_list:
                             sub_c = req_ev[req_ev[crs_col].astype(str).str.strip() == c]
-                            pdf_bytes = build_course_pdf_bytes(settings["event_name"], c, sub_c)
+                            pdf_bytes = build_course_pdf_bytes(
+                                settings["event_name"], c, sub_c, export_mode=pdf_mode
+                            )
                             safe_c = re.sub(r"[^\w\-]+", "_", c)
                             zf.writestr(f"{safe_c}.pdf", pdf_bytes)
                     st.download_button(
