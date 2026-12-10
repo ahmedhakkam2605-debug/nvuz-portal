@@ -3,22 +3,29 @@ import html
 import io
 import os
 import re
+import time
 import zipfile
 import pandas as pd
+import requests
+from requests.exceptions import ReadTimeout, RequestException
 import streamlit as st
 from weasyprint import HTML
 
-from local_db import (
-    DEFAULT_ACK_NOTE,
-    get_settings,
-    init_db,
-    load_df,
-    replace_table_from_df,
-    save_settings,
-)
+st.set_page_config(page_title="إدارة الكشوفات وجدولة الامتحانات", layout="wide")
 
-st.set_page_config(page_title="إدارة الكشوفات وجدولة الامتحانات (أوفلاين)", layout="wide")
-init_db()
+
+def get_secret(key: str, default: str = "") -> str:
+    try:
+        if key in st.secrets:
+            return str(st.secrets[key]).strip()
+    except Exception:
+        pass
+    return str(os.environ.get(key, default)).strip()
+
+
+DEFAULT_ACK_NOTE = (
+    "تمت مراجعة المقررات المسجلة أعلاه وتوقيع الطلاب بالعلم والموافقة على التسجيل."
+)
 
 
 def clean_id(val) -> str:
@@ -42,7 +49,6 @@ def extract_course_code_and_title(text: str) -> tuple:
     if not s:
         return "", ""
 
-    # لو فيه صيغة Course | Code أو Code | Course
     if "|" in s:
         p0, p1 = [x.strip() for x in s.split("|", 1)]
         if re.match(r"^[A-Za-z]{2,6}\s*\d{2,4}[A-Za-z]?$", p0, flags=re.IGNORECASE):
@@ -51,7 +57,6 @@ def extract_course_code_and_title(text: str) -> tuple:
             return " ".join(p1.upper().split()), " ".join(p0.split())
         s = f"{p0} - {p1}".strip(" -")
 
-    # صيغة الاسم متبوعاً بالكود بين قوسين: Pharmacology II (DPC 222)
     m_paren = re.search(r"\(([A-Za-z]{2,6}\s*\d{2,4}[A-Za-z]?)\)", s)
     if m_paren:
         code = " ".join(m_paren.group(1).upper().split())
@@ -59,14 +64,12 @@ def extract_course_code_and_title(text: str) -> tuple:
         title = re.sub(r"\s*[-–—]+\s*$", "", title).strip()
         return code, " ".join(title.split())
 
-    # صيغة الكود في البداية متبوعاً بداش أو نقطتين: DPC 222 - Pharmacology II
     m_prefix = re.match(r"^([A-Za-z]{2,6}\s*\d{2,4}[A-Za-z]?)\s*[-–—:|]+\s*(.+)$", s)
     if m_prefix:
         code = " ".join(m_prefix.group(1).upper().split())
         title = re.sub(r"\s*[-–—]+\s*$", "", m_prefix.group(2).strip()).strip()
         return code, " ".join(title.split())
 
-    # صيغة الاسم متبوعاً بداش ثم الكود في النهاية: Pharmacology II - DPC 222
     m_suffix = re.match(r"^(.+?)\s*[-–—]+\s*([A-Za-z]{2,6}\s*\d{2,4}[A-Za-z]?)$", s)
     if m_suffix:
         title = " ".join(m_suffix.group(1).strip().split())
@@ -113,6 +116,85 @@ def _pick_col(df: pd.DataFrame, candidates: list, fallback_idx: int = None) -> s
     if fallback_idx is not None and 0 <= fallback_idx < len(df.columns):
         return df.columns[fallback_idx]
     return ""
+
+
+def call_sheet_api(action: str, sheet_name: str, rows=None, timeout: int = 35, retries: int = 1) -> dict:
+    url = get_secret("apps_script_url")
+    token = get_secret("apps_script_token")
+    payload = {"token": token, "action": action, "sheet": sheet_name}
+    if rows is not None:
+        payload["rows"] = rows
+
+    for attempt in range(retries + 1):
+        try:
+            resp = requests.post(url, json=payload, timeout=timeout)
+            resp.raise_for_status()
+            data = resp.json()
+            if data.get("status") != "ok":
+                st.error(f"رد السيرفر ({sheet_name}): {data}")
+                st.stop()
+            return data
+        except ReadTimeout:
+            if attempt < retries:
+                time.sleep(1.0)
+                continue
+            st.warning(
+                f"استجابة Google Apps Script تأخرت لـ ({sheet_name}). اضغط (🔄 تحديث البيانات) أو جرّب مرة أخرى بعد قليل."
+            )
+            st.stop()
+        except RequestException as e:
+            st.error(f"تعذر الاتصال بـ Google Sheets ({sheet_name}): {e}")
+            st.stop()
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def _cached_get_all(sheet_name: str) -> list:
+    res = call_sheet_api("get_all", sheet_name, timeout=35, retries=1)
+    return res.get("records", [])
+
+
+def load_df(sheet_name: str) -> pd.DataFrame:
+    records = _cached_get_all(sheet_name)
+    return pd.DataFrame(records)
+
+
+def replace_sheet(sheet_name: str, rows: list):
+    clean_rows = []
+    for r in rows:
+        clean_rows.append([
+            "" if pd.isna(cell) else (
+                cell.strftime("%Y-%m-%d %H:%M:%S") if hasattr(cell, "strftime") else str(cell)
+            )
+            for cell in r
+        ])
+    call_sheet_api("replace_all", sheet_name, rows=clean_rows, timeout=75, retries=1)
+    _cached_get_all.clear()
+
+
+def get_settings() -> dict:
+    defaults = {
+        "event_name": "Makeup Exam - Fall 2026",
+        "registration_status": "Open",
+        "max_courses_per_student": "5",
+        "acknowledgment_note": DEFAULT_ACK_NOTE,
+    }
+    try:
+        df = load_df("Settings")
+    except Exception:
+        return defaults
+    if df.empty or "Key" not in df.columns or "Value" not in df.columns:
+        return defaults
+    for _, row in df.iterrows():
+        k = "" if pd.isna(row["Key"]) else str(row["Key"]).strip()
+        v = "" if pd.isna(row["Value"]) else str(row["Value"]).strip()
+        if k:
+            defaults[k] = v
+    return defaults
+
+
+def save_settings(settings_dict: dict):
+    rows = [["Key", "Value"]] + [[k, str(v)] for k, v in settings_dict.items()]
+    replace_sheet("Settings", rows)
 
 
 def split_cell_names(raw_text: str, reference_advisors: list = None) -> list:
@@ -295,7 +377,7 @@ def parse_schedule_excel_bytes(file_bytes: bytes, file_name: str) -> pd.DataFram
 def find_unmatched_course_suggestions(schedule_df: pd.DataFrame, reg_df: pd.DataFrame) -> list:
     """
     يكتشف أي مادة في جدول الامتحانات لم يحدث لها تطابق مباشر في Course Registration
-    (مثل: Faculty Elective أو صياغة مختلفة) ويرشح أقرب مادة من ملف التسجيل لكي يسأل المستخدم ويؤكد.
+    (مثل: Faculty Elective أو صياغة مختلفة) ويرشح أقرب مادة بالكود والاسم لكي يسأل المستخدم ويؤكد.
     """
     if schedule_df.empty or reg_df.empty:
         return []
@@ -801,7 +883,11 @@ def build_advisor_conflicts_pdf_bytes(
             student_map.setdefault(key, {"same_time": [], "same_day_3plus": []})
             slot_txt = " ".join(
                 str(x).strip()
-                for x in [r.get("Day", ""), r.get("Date", ""), f"({r.get('Session_Time', '')})" if str(r.get("Session_Time", "")).strip() else ""]
+                for x in [
+                    r.get("Day", ""),
+                    r.get("Date", ""),
+                    f"({r.get('Session_Time', '')})" if str(r.get("Session_Time", "")).strip() else "",
+                ]
                 if str(x).strip()
             )
             crs_html = _format_conflict_course_list(r.get("Conflicting_Courses", ""))
@@ -914,7 +1000,7 @@ def build_advisor_conflicts_pdf_bytes(
             </tbody>
           </table>
           <div class="sig-footer">
-            <div class="sig-right">توقيع المرشد الأكاديمي: {html.escape(adv_name)} &nbsp;&nbsp;&nbsp; .............................................</div>
+            <div class="sig-right">توقيع المرشد الأكاديمي: د. {html.escape(adv_name)} &nbsp;&nbsp;&nbsp; .............................................</div>
           </div>
         </div>
         """)
@@ -1169,24 +1255,22 @@ def analyze_exam_conflicts(
 
 # ---------------- Auth & Header ----------------
 
-settings = get_settings()
-
 if "authed" not in st.session_state:
     st.session_state.authed = False
 
 if not st.session_state.authed:
-    st.title("تسجيل دخول الإدارة (وضع أوفلاين)")
-    st.caption("كلمة المرور الافتراضية لأول تشغيل: admin (يمكن تغييرها من تبويب الإعدادات).")
+    st.title("تسجيل دخول الإدارة")
     pw = st.text_input("كلمة المرور:", type="password")
     if st.button("دخول", type="primary"):
-        if pw == settings.get("admin_password", "admin"):
+        if pw == get_secret("admin_password"):
             st.session_state.authed = True
             st.rerun()
         else:
             st.error("كلمة المرور غير صحيحة.")
     st.stop()
 
-st.title(f"إدارة — {settings['event_name']} (Offline)")
+settings = get_settings()
+st.title(f"إدارة — {settings['event_name']}")
 
 top_b1, top_b2, _ = st.columns([1, 1.5, 4])
 with top_b1:
@@ -1194,12 +1278,13 @@ with top_b1:
         st.session_state.authed = False
         st.rerun()
 with top_b2:
-    if st.button("🔄 تحديث العرض"):
+    if st.button("🔄 تحديث البيانات"):
+        _cached_get_all.clear()
         st.rerun()
 
 tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
     "⚙️ الإعدادات والتقديم",
-    "📤 رفع واستيراد الإكسيل",
+    "📤 رفع الإكسيل",
     "📊 متابعة المرشدين",
     "🖨️ تصدير PDF و Excel",
     "📋 كشوف السكاشن والـ Subgroups",
@@ -1225,60 +1310,35 @@ with tab1:
         value=settings.get("acknowledgment_note", DEFAULT_ACK_NOTE),
         height=110,
     )
-    new_pw = st.text_input(
-        "كلمة مرور الدخول المحلي:",
-        value=settings.get("admin_password", "admin"),
-        type="password",
-    )
     if st.button("حفظ الإعدادات", type="primary"):
         updated_settings = dict(settings)
         updated_settings["event_name"] = new_event.strip()
         updated_settings["registration_status"] = new_status
         updated_settings["max_courses_per_student"] = str(new_max)
         updated_settings["acknowledgment_note"] = new_ack.strip()
-        if new_pw.strip():
-            updated_settings["admin_password"] = new_pw.strip()
         save_settings(updated_settings)
-        st.success("تم حفظ الإعدادات محلياً في قاعدة البيانات (exam_manager.db).")
+        st.success("تم حفظ الإعدادات ونص التقرير في Google Sheets.")
         st.rerun()
 
 with tab2:
     c1, c2 = st.columns(2)
     with c1:
-        st.markdown("**1) ملف تسجيل المواد (.xls / .xlsx)**")
+        st.markdown("**ملف تسجيل المواد (.xls / .xlsx)**")
         reg_file = st.file_uploader("اختر الملف", type=["xls", "xlsx"], key="reg_up")
-        if reg_file and st.button("حفظ المواد محلياً"):
+        if reg_file and st.button("تحديث المواد"):
             df_reg = parse_registration_bytes(reg_file.getvalue(), reg_file.name)
             if not df_reg.empty:
-                replace_table_from_df("Registrations_Data", df_reg)
-            st.success(f"تم حفظ {len(df_reg)} سجل في قاعدة البيانات المحلية.")
+                replace_sheet("Registrations_Data", [df_reg.columns.tolist()] + df_reg.values.tolist())
+            st.success(f"تم تحديث {len(df_reg)} سجل (شامل السكاشن وأسماء المشرفين).")
 
     with c2:
-        st.markdown("**2) ملف المرشدين (.xls / .xlsx) — Code | Student Name | Academic Guide**")
+        st.markdown("**ملف المرشدين (.xls / .xlsx) — Code | Student Name | Academic Guide**")
         adv_file = st.file_uploader("اختر الملف", type=["xls", "xlsx"], key="adv_up")
-        if adv_file and st.button("حفظ المرشدين محلياً"):
+        if adv_file and st.button("تحديث المرشدين"):
             df_adv = parse_advisors_bytes(adv_file.getvalue(), adv_file.name)
             if not df_adv.empty:
-                replace_table_from_df("Advisors_Data", df_adv)
-            st.success(f"تم حفظ {len(df_adv)} سجل في قاعدة البيانات المحلية.")
-
-    st.divider()
-    st.markdown("**3) استيراد اختياري لشيت طلبات المرشدين (Event_Requests) من Excel / CSV (لو منزّل من Google Sheets)**")
-    req_import_file = st.file_uploader(
-        "اختر ملف Event_Requests (.xlsx / .xls / .csv)",
-        type=["xlsx", "xls", "csv"],
-        key="req_imp_up",
-    )
-    if req_import_file and st.button("استيراد Event_Requests لقاعدة البيانات المحلية"):
-        if req_import_file.name.lower().endswith(".csv"):
-            df_req_imp = pd.read_csv(io.BytesIO(req_import_file.getvalue())).fillna("")
-        else:
-            df_req_imp = pd.read_excel(io.BytesIO(req_import_file.getvalue())).fillna("")
-        if not df_req_imp.empty:
-            replace_table_from_df("Event_Requests", df_req_imp)
-            st.success(f"تم استيراد {len(df_req_imp)} طلب بنجاح.")
-        else:
-            st.warning("الملف المرفوع فارغ.")
+                replace_sheet("Advisors_Data", [df_adv.columns.tolist()] + df_adv.values.tolist())
+            st.success(f"تم تحديث {len(df_adv)} سجل.")
 
 with tab3:
     adv_df = load_df("Advisors_Data")
@@ -1312,12 +1372,12 @@ with tab3:
             summary["إجمالي المواد المسجلة"] = 0
         st.dataframe(summary, use_container_width=True)
     else:
-        st.info("لا توجد بيانات مرشدين بعد. ارفع ملف المرشدين من تبويب (رفع واستيراد الإكسيل).")
+        st.info("لا توجد بيانات مرشدين بعد.")
 
 with tab4:
     req_df = load_df("Event_Requests")
     if req_df.empty:
-        st.info("لا توجد طلبات مسجلة حالياً. يمكنك استيراد ملف Event_Requests من تبويب (رفع واستيراد الإكسيل) إن وجد.")
+        st.info("لا توجد طلبات مسجلة بعد.")
     else:
         ev_col = _pick_col(req_df, ["Event_Name", "event_name", "Event"])
         crs_col = _pick_col(req_df, ["Course", "course"])
@@ -1404,13 +1464,13 @@ with tab5:
     up_c1, up_c2 = st.columns(2)
     with up_c1:
         direct_reg_file = st.file_uploader(
-            "ملف تسجيل المواد (.xls / .xlsx) — اختياري لو محفوظ مسبقاً محلياً",
+            "ملف تسجيل المواد (.xls / .xlsx) — اختياري لو مرفوع مسبقاً في Google Sheets",
             type=["xls", "xlsx"],
             key="tab5_reg_up",
         )
     with up_c2:
         direct_adv_file = st.file_uploader(
-            "ملف المرشدين الأكاديميين (all advisors.xlsx) — اختياري لو محفوظ مسبقاً",
+            "ملف المرشدين الأكاديميين (all advisors.xlsx) — اختياري لو مرفوع مسبقاً",
             type=["xls", "xlsx"],
             key="tab5_adv_up",
         )
@@ -1435,7 +1495,7 @@ with tab5:
         reg_source_df = load_df("Registrations_Data")
 
     if reg_source_df.empty:
-        st.info("ارفع ملف تسجيل المواد (.xls / .xlsx) أعلاه أو احفظه من تبويب (رفع واستيراد الإكسيل).")
+        st.info("ارفع ملف تسجيل المواد (.xls / .xlsx) أعلاه أو حدّثه من تبويب (رفع الإكسيل).")
     elif "Section" not in reg_source_df.columns:
         st.warning("البيانات المحفوظة حالياً قديمة ولا تحتوي على عمود Section/Instructors. ارفع ملف التسجيل مرة واحدة لتحديثها.")
     else:
@@ -1485,7 +1545,7 @@ with tab5:
 
         if filter_mode.startswith("حسب اسم الدكتور"):
             if not reference_advisors:
-                st.warning("ارفع ملف all advisors.xlsx (أو احفظ المرشدين في تبويب رفع الإكسيل) لاعتماد الأسماء منه.")
+                st.warning("ارفع ملف all advisors.xlsx (أو حدّث المرشدين في تبويب رفع الإكسيل) لاعتماد الأسماء منه.")
             else:
                 sel_doc = st.selectbox("اختر اسم الدكتور / Advisor:", options=reference_advisors, key="tab5_doc_sel")
                 only_subs = st.checkbox("عرض الـ Subgroups فقط (استبعاد Group العام)", value=True, key="tab5_only_subs")
@@ -1620,13 +1680,13 @@ with tab6:
         )
     with u_col2:
         conflict_reg_file = st.file_uploader(
-            "2) ملف Course Registration (.xls / .xlsx) — اختياري لو محفوظ مسبقاً",
+            "2) ملف Course Registration (.xls / .xlsx) — اختياري لو مرفوع مسبقاً",
             type=["xls", "xlsx"],
             key="tab6_reg_file",
         )
     with u_col3:
         conflict_adv_file = st.file_uploader(
-            "3) ملف Academic Advisors (.xls / .xlsx) — اختياري لو محفوظ مسبقاً",
+            "3) ملف Academic Advisors (.xls / .xlsx) — اختياري لو مرفوع مسبقاً",
             type=["xls", "xlsx"],
             key="tab6_adv_file",
         )
@@ -1663,7 +1723,6 @@ with tab6:
         else load_df("Advisors_Data")
     )
 
-    # فحص أي مادة لم يحدث لها correlation مباشر مع Course Registration وسؤال المستخدم لتأكيدها
     unmatched_items = find_unmatched_course_suggestions(
         st.session_state.tab6_working_sched_df, reg_for_conflict
     )
@@ -1677,12 +1736,15 @@ with tab6:
             all_opts = item_u["all_reg_courses"]
             sugg = item_u["suggested_course"]
             sugg_fmt = format_code_dash_name(sugg)
+            sug_code_disp = item_u["suggested_code"] or "غير محدد"
             default_ix = all_opts.index(sugg) if sugg in all_opts else 0
 
             rc1, rc2, rc3 = st.columns([2.3, 3.0, 0.9])
             with rc1:
                 st.markdown(f"**المادة في الجدول:** `{item_u['schedule_course']}`")
-                st.markdown(f"هل تقصد: **`{sugg_fmt}`**؟ *(تطابق {item_u['similarity_pct']}%)*")
+                st.markdown(
+                    f"هل تقصد: **`{sugg_fmt}`**؟ (كودها: `{sug_code_disp}` — تطابق {item_u['similarity_pct']}%)"
+                )
             with rc2:
                 picked_target = st.selectbox(
                     "اختر المادة المطابقة من Course Registration:",
