@@ -154,6 +154,221 @@ def replace_sheet(sheet_name: str, rows: list):
   _cached_get_all.clear()
 
 
+# ---------------- Student Course History Engine ----------------
+
+HISTORY_HEADERS = [
+    "Student_ID",
+    "Student_Name",
+    "Course_Code",
+    "Course_Name",
+    "Best_Grade",
+    "Status",
+    "Is_Passed",
+    "Attempts",
+    "Last_Semester",
+    "CGPA",
+]
+
+PASSED_GRADES_SET = {
+    "A+",
+    "A",
+    "A-",
+    "B+",
+    "B",
+    "B-",
+    "C+",
+    "C",
+    "C-",
+    "D+",
+    "D",
+    "PASS",
+    "P",
+}
+
+GRADE_RANK_MAP = {
+    "A+": 13,
+    "A": 12,
+    "A-": 11,
+    "B+": 10,
+    "B": 9,
+    "B-": 8,
+    "C+": 7,
+    "C": 6,
+    "C-": 5,
+    "D+": 4,
+    "D": 3,
+    "PASS": 2,
+    "P": 2,
+    "W": 1,
+    "FAIL": 0,
+    "F": 0,
+}
+
+
+def parse_uploaded_history_file(
+    file_bytes: bytes, file_name: str
+) -> pd.DataFrame:
+  name_l = file_name.lower()
+  if name_l.endswith(".csv"):
+    raw = pd.read_csv(io.BytesIO(file_bytes))
+  else:
+    raw = pd.read_excel(io.BytesIO(file_bytes))
+
+  if raw is None or raw.empty:
+    return pd.DataFrame(columns=HISTORY_HEADERS)
+
+  sid_col = _pick_col(raw, ["StudentId", "Student_ID", "Student ID", "Code"])
+  name_ar_col = _pick_col(raw, ["NameAr", "Student_Name", "Student Name", "Name"])
+  name_en_col = _pick_col(raw, ["NameEn"])
+  code_col = _pick_col(raw, ["CourseCode", "Course_Code", "Course Code"])
+  cname_col = _pick_col(raw, ["CourseName", "Course_Name", "Course Name"])
+  grade_col = _pick_col(raw, ["Grade", "Best_Grade"])
+  sem_yr_col = _pick_col(raw, ["SemesterYear", "AcademicYear"])
+  sem_col = _pick_col(raw, ["Semester", "Last_Semester"])
+  cgpa_col = _pick_col(raw, ["CGPA"])
+
+  if not sid_col or not code_col or not grade_col:
+    return pd.DataFrame(columns=HISTORY_HEADERS)
+
+  work = pd.DataFrame()
+  work["Student_ID"] = raw[sid_col].apply(clean_id)
+  if name_ar_col:
+    work["Student_Name"] = raw[name_ar_col].fillna("").astype(str).str.strip()
+    if name_en_col:
+      en_s = raw[name_en_col].fillna("").astype(str).str.strip()
+      work["Student_Name"] = work["Student_Name"].where(
+          work["Student_Name"] != "", en_s
+      )
+  elif name_en_col:
+    work["Student_Name"] = raw[name_en_col].fillna("").astype(str).str.strip()
+  else:
+    work["Student_Name"] = ""
+
+  work["Course_Code"] = raw[code_col].apply(format_code_spaced)
+  work["_ck"] = raw[code_col].apply(normalize_code)
+  work["Course_Name"] = (
+      raw[cname_col].fillna("").astype(str).str.strip() if cname_col else ""
+  )
+  work["Grade_Norm"] = (
+      raw[grade_col].fillna("").astype(str).str.strip().str.upper()
+  )
+
+  if sem_yr_col and sem_col:
+    work["Term_Label"] = (
+        raw[sem_yr_col].fillna("").astype(str).str.strip()
+        + " "
+        + raw[sem_col].fillna("").astype(str).str.strip()
+    ).str.strip()
+  elif sem_col:
+    work["Term_Label"] = raw[sem_col].fillna("").astype(str).str.strip()
+  else:
+    work["Term_Label"] = ""
+
+  work["CGPA_Val"] = (
+      raw[cgpa_col].fillna("").astype(str).str.strip() if cgpa_col else ""
+  )
+
+  # تجاهل الصفوف التي لا تحتوي على كود طالب أو كود مقرر أو تقدير فعلي
+  work = work[
+      (work["Student_ID"] != "")
+      & (work["_ck"] != "")
+      & (work["_ck"] != "NAN")
+      & (work["Grade_Norm"] != "")
+      & (work["Grade_Norm"] != "NAN")
+  ].copy()
+
+  if work.empty:
+    return pd.DataFrame(columns=HISTORY_HEADERS)
+
+  summary_rows = []
+  for (sid, ck), gdf in work.groupby(["Student_ID", "_ck"], sort=False):
+    st_names = [x for x in gdf["Student_Name"] if x]
+    c_names = [x for x in gdf["Course_Name"] if x]
+    grades_list = gdf["Grade_Norm"].tolist()
+    ever_passed = any(g in PASSED_GRADES_SET for g in grades_list)
+
+    best_grade = max(
+        grades_list, key=lambda g: GRADE_RANK_MAP.get(g, -1)
+    )
+    terms = [x for x in gdf["Term_Label"] if x]
+    cgpas = [x for x in gdf["CGPA_Val"] if x and x.lower() != "nan"]
+
+    summary_rows.append({
+        "Student_ID": sid,
+        "Student_Name": st_names[0] if st_names else "",
+        "Course_Code": format_code_spaced(ck),
+        "Course_Name": c_names[-1] if c_names else "",
+        "Best_Grade": best_grade,
+        "Status": "Passed (Locked)" if ever_passed else "Not Passed (Open)",
+        "Is_Passed": "Yes" if ever_passed else "No",
+        "Attempts": int(len(gdf)),
+        "Last_Semester": terms[-1] if terms else "",
+        "CGPA": cgpas[-1] if cgpas else "",
+    })
+
+  out_df = pd.DataFrame(summary_rows, columns=HISTORY_HEADERS)
+  out_df = out_df.sort_values(
+      by=["Student_ID", "Course_Code"]
+  ).reset_index(drop=True)
+  return out_df
+
+
+def load_history_df(force_reload: bool = False) -> pd.DataFrame:
+  if not force_reload and "history_df_state" in st.session_state:
+    return st.session_state.history_df_state.copy()
+
+  df = load_df("Student_History")
+  if df is None or df.empty:
+    res = pd.DataFrame(columns=HISTORY_HEADERS)
+  else:
+    out = df.copy()
+    for col in HISTORY_HEADERS:
+      if col not in out.columns:
+        out[col] = ""
+    out["Student_ID"] = out["Student_ID"].apply(clean_id)
+    out["Course_Code"] = out["Course_Code"].apply(format_code_spaced)
+    out["Is_Passed"] = (
+        out["Is_Passed"]
+        .fillna("No")
+        .astype(str)
+        .str.strip()
+        .apply(
+            lambda x: "Yes" if x.lower() in ("yes", "true", "1") else "No"
+        )
+    )
+    res = out[out["Student_ID"] != ""][HISTORY_HEADERS].reset_index(drop=True)
+
+  st.session_state.history_df_state = res.copy()
+  return res.copy()
+
+
+def save_history_df(df: pd.DataFrame):
+  clean_df = df.copy()
+  for col in HISTORY_HEADERS:
+    if col not in clean_df.columns:
+      clean_df[col] = ""
+  clean_df = clean_df[HISTORY_HEADERS].fillna("")
+  rows = [HISTORY_HEADERS] + clean_df.values.tolist()
+  replace_sheet("Student_History", rows)
+  st.session_state.history_df_state = clean_df.copy()
+
+
+def build_passed_courses_lookup(history_df: pd.DataFrame) -> dict:
+  """يرجع قاموس: {Student_ID: {normalized_course_code: row_dict}} للمقررات المجتازة فقط."""
+  lookup = {}
+  if history_df is None or history_df.empty:
+    return lookup
+  passed_only = history_df[
+      history_df["Is_Passed"].astype(str).str.lower() == "yes"
+  ]
+  for _, r in passed_only.iterrows():
+    sid = clean_id(r.get("Student_ID", ""))
+    ck = normalize_code(r.get("Course_Code", ""))
+    if sid and ck:
+      lookup.setdefault(sid, {})[ck] = r.to_dict()
+  return lookup
+
+
 # ---------------- Email Alert Settings & Sender ----------------
 
 ALERT_SETTINGS_HEADERS = ["Key", "Value"]
@@ -210,16 +425,8 @@ def send_violation_email_alert(
 
   max_preview = 60
   sample_df = violations_df.head(max_preview)
-  rows_txt = []
   rows_html = []
   for i, r in sample_df.iterrows():
-    line_txt = (
-        f"{i + 1}. [{r['Severity']}] {r['Status']} | الطالب: {r['Student_ID']} - "
-        f"{r['Student_Name']} | المرشد: {r['Advisor_Name']} | المقرر: "
-        f"{r['Course_Code']} | Proposed: {r['Proposed_Lab']} | Actual Sub/Grp: "
-        f"{r['Actual_SubGrp']} / {r['Actual_Grp']}"
-    )
-    rows_txt.append(line_txt)
     rows_html.append(f"""
       <tr>
         <td>{i + 1}</td>
@@ -235,14 +442,6 @@ def send_violation_email_alert(
     """)
 
   subject = f"[NVU Audit Alert] رصد {len(violations_df)} مخالفة/اختلاف في التسجيل ({scope_label})"
-  plain_body = (
-      f"تنبيه آلي من نظام التدقيق والمطابقة (Proposed Plan vs Actual Registration)\n"
-      f"النطاق: {scope_label}\n"
-      f"الوقت: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
-      f"إجمالي المخالفات والاختلافات: {len(violations_df)}\n\n"
-      + "\n".join(rows_txt)
-  )
-
   html_body = f"""<!DOCTYPE html>
 <html lang="ar" dir="rtl">
 <head><meta charset="UTF-8"></head>
@@ -1012,8 +1211,10 @@ def run_plan_vs_actual_audit(
     curriculum_df: pd.DataFrame,
     advisor_filter: str = "الكل",
     advisor_map: dict = None,
+    passed_lookup: dict = None,
 ) -> pd.DataFrame:
   advisor_map = advisor_map or {}
+  passed_lookup = passed_lookup or {}
   curr_map = {}
   for _, cr in curriculum_df.iterrows():
     ck = normalize_code(cr["Course_Code"])
@@ -1066,6 +1267,7 @@ def run_plan_vs_actual_audit(
     a_row = act_lookup.get((sid, ck))
     c_info = curr_map.get(ck, {})
     adv_info = advisor_map.get(sid, {})
+    passed_info = passed_lookup.get(sid, {}).get(ck)
 
     adv_name = (
         (p_row.get("Advisor_Name") if p_row else "")
@@ -1097,7 +1299,11 @@ def run_plan_vs_actual_audit(
     p_norm = normalize_lab_token(prop_lab_raw)
     a_norm = normalize_lab_token(actual_group_or_sub)
 
-    if p_row and not a_row:
+    if passed_info and (a_row or p_row):
+      prev_g = passed_info.get("Best_Grade", "")
+      status = f"⛔ مقرر مجتاز مسبقاً بتقدير ({prev_g}) — مقفل في التسجيل"
+      severity = "Critical"
+    elif p_row and not a_row:
       status = "❌ في الخطة ولم يُسجل فعلياً"
       severity = "High"
     elif a_row and not p_row:
@@ -1237,6 +1443,7 @@ with h2:
   if st.button("🔄 تحديث من Sheets"):
     _cached_get_all.clear()
     st.session_state.pop("curr_df_state", None)
+    st.session_state.pop("history_df_state", None)
     st.rerun()
 with h3:
   if st.button("تسجيل خروج"):
@@ -1244,15 +1451,18 @@ with h3:
     st.rerun()
 
 curriculum_df = load_curriculum_df(force_reload=False)
+history_df = load_history_df(force_reload=False)
+passed_courses_lookup = build_passed_courses_lookup(history_df)
 advisors_df = load_df("Advisors_Data")
 proposed_df = load_df("Proposed_Plans")
 if not proposed_df.empty and "Plan_Status" not in proposed_df.columns:
   proposed_df["Plan_Status"] = "Locked"
 alert_cfg = load_alert_settings()
 
-t_audit, t_settings, t_plans = st.tabs([
+t_audit, t_history, t_settings, t_plans = st.tabs([
     "🔍 Audit: مقارنة التسجيل (XLS / PDF) مع Proposed Plan",
-    "⚙️ Settings — الـ Semesters واللائحة والـ Labs والإيميل",
+    "📚 السجل التاريخي والمواد المغلقة للطلاب",
+    "⚙️ Settings — السجل التاريخي واللائحة والـ Labs والإيميل",
     "🔓 إدارة الخطط المعتمدة وفك القفل",
 ])
 
@@ -1334,6 +1544,7 @@ with t_audit:
           curriculum_df=curriculum_df,
           advisor_filter=sel_adv_audit,
           advisor_map=advisor_map,
+          passed_lookup=passed_courses_lookup,
       )
       if not audit_res_df.empty:
         violations_df = audit_res_df[audit_res_df["Severity"] != "OK"].copy()
@@ -1346,7 +1557,7 @@ with t_audit:
             int((audit_res_df["Severity"] == "Medium").sum()),
         )
         m4.metric(
-            "🚨 مخالفات / لاب مقفول",
+            "🚨 مخالفات / لاب أو مقرر مقفول",
             int(audit_res_df["Severity"].isin(["High", "Critical"]).sum()),
         )
 
@@ -1421,7 +1632,89 @@ with t_audit:
               mime="application/pdf",
           )
 
+with t_history:
+  st.markdown("### 📚 حالة المقررات السابقة للطلاب (المغلقة في التسجيل vs المفتوحة)")
+  if history_df.empty:
+    st.info(
+        "لا يوجد سجل تاريخي مرفوع بعد. ارفع ملف `students_course_history.csv` من تبويب **Settings** ليتم قفل المواد المجتازة تلقائياً."
+    )
+  else:
+    hm1, hm2, hm3 = st.columns(3)
+    hm1.metric("إجمالي الطلاب بالسجل", int(history_df["Student_ID"].nunique()))
+    hm2.metric(
+        "🔒 مقررات مجتازة (مغلقة في التسجيل)",
+        int((history_df["Is_Passed"] == "Yes").sum()),
+    )
+    hm3.metric(
+        "🟢 مقررات غير مجتازة (متاحة للإعادة)",
+        int((history_df["Is_Passed"] == "No").sum()),
+    )
+
+    h_search = st.text_input(
+        "ابحث بكود الطالب أو اسمه لمعاينة المواد المغلقة والمفتوحة له:",
+        placeholder="مثال: 5241002 أو على مصطفى",
+    ).strip()
+
+    if h_search:
+      q_low = h_search.lower()
+      sub_h = history_df[
+          history_df["Student_ID"].str.lower().str.contains(q_low, na=False)
+          | history_df["Student_Name"].str.lower().str.contains(q_low, na=False)
+      ].copy()
+
+      if sub_h.empty:
+        st.warning("لم يتم العثور على طالب مطابق.")
+      else:
+        st.dataframe(sub_h, use_container_width=True, hide_index=True)
+        # عرض المقررات المتبقية من اللائحة التي لم يجتزها الطالب بعد
+        first_sid = sub_h.iloc[0]["Student_ID"]
+        locked_set = set(passed_courses_lookup.get(first_sid, {}).keys())
+        open_curr_df = curriculum_df[
+            ~curriculum_df["Course_Code"].apply(normalize_code).isin(locked_set)
+        ][["Semester", "Course_Code", "Course_Name", "Credit_Hours", "Has_Lab"]]
+        st.markdown(
+            f"**المقررات المتاحة للتسجيل للطالب `{first_sid}` (بعد إغلاق {len(locked_set)} مقرر مجتاز):**"
+        )
+        st.dataframe(open_curr_df, use_container_width=True, hide_index=True)
+    else:
+      st.dataframe(history_df.head(100), use_container_width=True, hide_index=True)
+
 with t_settings:
+  st.markdown("### 📚 رفع وتحديث السجل التاريخي للطلاب (`students_course_history.csv`)")
+  st.caption(
+      "عند رفع الملف هنا، يتم حفظ حالة كل مقرر في شيت `Student_History` بحيث تُغلق المواد الناجحة (`A+` إلى `D` و`PASS`) تلقائياً ولا تظهر في صفحة التسجيل."
+  )
+  up_hist_file = st.file_uploader(
+      "ارفع ملف السجل التاريخي (students_course_history.csv أو .xlsx):",
+      type=["csv", "xlsx", "xls"],
+      key="up_hist_file_key",
+  )
+  if up_hist_file is not None:
+    parsed_hist = parse_uploaded_history_file(
+        up_hist_file.getvalue(), up_hist_file.name
+    )
+    if parsed_hist.empty:
+      st.error("تعذر قراءة بيانات صالحة من الملف المرفوع.")
+    else:
+      st.info(
+          f"تم تحليل السجل: **{parsed_hist['Student_ID'].nunique()}** طالب | "
+          f"**{int((parsed_hist['Is_Passed'] == 'Yes').sum())}** مقرر مجتاز (سيُغلق) | "
+          f"**{int((parsed_hist['Is_Passed'] == 'No').sum())}** مقرر غير مجتاز (سيبقى متاحاً)."
+      )
+      st.dataframe(
+          parsed_hist.head(15), use_container_width=True, hide_index=True
+      )
+      if st.button(
+          "💾 حفظ السجل التاريخي وقفل المواد المجتازة في Sheets",
+          type="primary",
+      ):
+        save_history_df(parsed_hist)
+        st.success(
+            "✅ تم حفظ السجل التاريخي في شيت `Student_History` وتحديث قائمة المواد المغلقة."
+        )
+        st.rerun()
+
+  st.divider()
   st.markdown("### 📧 إعدادات تنبيهات الإيميل (من إيميل لإيميل عند المخالفات)")
   with st.form("email_alert_settings_form"):
     ec1, ec2, ec3 = st.columns(3)
