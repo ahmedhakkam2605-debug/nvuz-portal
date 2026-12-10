@@ -7,3 +7,4 @@ weasyprint
 pillow
 pypdfium2
 pytesseract
+pypdf
