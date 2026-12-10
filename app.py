@@ -22,6 +22,12 @@ def clean_id(val) -> str:
     return re.sub(r"\.0$", "", s).strip()
 
 
+def normalize_name(name: str) -> str:
+    if name is None or pd.isna(name):
+        return ""
+    return " ".join(str(name).lower().split())
+
+
 def split_course_code_name(course_full: str):
     if "|" in course_full:
         parts = course_full.split("|", 1)
@@ -99,6 +105,33 @@ def save_settings(settings_dict: dict):
     replace_sheet("Settings", rows)
 
 
+def split_cell_names(raw_text: str, reference_advisors: list = None) -> list:
+    """
+    يفصل الأسماء المتعددة داخل الخلية الواحدة (' - ') ويطابقها مع قائمة
+    المرشدين الأكاديميين المعتمدة لتجنب التداخل بين الأسماء.
+    """
+    if not raw_text or pd.isna(raw_text):
+        return []
+    parts = [" ".join(p.strip().split()) for p in str(raw_text).split(" - ") if p.strip()]
+    if not reference_advisors:
+        return parts
+
+    ref_by_norm = {normalize_name(n): n for n in reference_advisors if normalize_name(n)}
+    resolved = []
+    for p in parts:
+        pn = normalize_name(p)
+        if pn in ref_by_norm:
+            resolved.append(ref_by_norm[pn])
+        else:
+            matched_ref = None
+            for r_norm, r_disp in ref_by_norm.items():
+                if pn and (pn in r_norm or r_norm in pn):
+                    matched_ref = r_disp
+                    break
+            resolved.append(matched_ref if matched_ref else p)
+    return resolved
+
+
 def parse_advisors_excel(uploaded_file) -> pd.DataFrame:
     xls = pd.ExcelFile(uploaded_file)
     first_sheet = xls.sheet_names[0]
@@ -161,6 +194,12 @@ def parse_registration_excel(uploaded_file) -> pd.DataFrame:
         if not course_title:
             continue
 
+        sec_val = raw_df.iloc[1, 0] if raw_df.shape[0] > 1 else ""
+        section_label = "" if pd.isna(sec_val) else str(sec_val).strip()
+
+        inst_val = raw_df.iloc[2, 0] if raw_df.shape[0] > 2 else ""
+        instructors_raw = "" if pd.isna(inst_val) else str(inst_val).strip()
+
         header_idx = None
         for idx in range(min(8, len(raw_df))):
             row_vals = [str(x).strip().lower() for x in raw_df.iloc[idx].tolist() if pd.notna(x)]
@@ -184,13 +223,44 @@ def parse_registration_excel(uploaded_file) -> pd.DataFrame:
                 "Code": data_df[code_col].apply(clean_id),
                 "Student Name": data_df[name_col].fillna("").astype(str).str.strip(),
                 "Course": course_title,
+                "Section": section_label,
+                "Instructors": instructors_raw,
             })
             sub = sub[(sub["Code"] != "") & (sub["Code"].str.lower() != "code")]
             all_records.append(sub)
 
     if not all_records:
-        return pd.DataFrame(columns=["Code", "Student Name", "Course"])
+        return pd.DataFrame(columns=["Code", "Student Name", "Course", "Section", "Instructors"])
     return pd.concat(all_records, ignore_index=True).drop_duplicates().fillna("")
+
+
+def _get_logos_html():
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    right_logo_path = os.path.join(base_dir, "logo_right.png")
+    left_logo_path = os.path.join(base_dir, "logo_left.png")
+
+    if os.path.exists(right_logo_path):
+        right_logo_html = (
+            f'<img src="file://{right_logo_path}" alt="Right Logo" '
+            f'style="height: 58px; width: auto; object-fit: contain;">'
+        )
+    else:
+        right_logo_html = (
+            '<div style="display:inline-block;border:1.5px solid #222;'
+            'padding:6px 12px;font-weight:bold;">NVU</div>'
+        )
+
+    if os.path.exists(left_logo_path):
+        left_logo_html = (
+            f'<img src="file://{left_logo_path}" alt="Left Logo" '
+            f'style="height: 46px; width: auto; object-fit: contain;">'
+        )
+    else:
+        left_logo_html = (
+            '<div style="font-size:9pt;font-weight:bold;">'
+            "Faculty of Oral and Dental Medicine<br>كلية طب الفم والأسنان</div>"
+        )
+    return base_dir, right_logo_html, left_logo_html
 
 
 def build_course_pdf_bytes(
@@ -217,32 +287,7 @@ def build_course_pdf_bytes(
     students_sorted = df_work.sort_values(by="_sid").reset_index(drop=True)
     total_count = len(students_sorted)
 
-    base_dir = os.path.dirname(os.path.abspath(__file__))
-    right_logo_path = os.path.join(base_dir, "logo_right.png")
-    left_logo_path = os.path.join(base_dir, "logo_left.png")
-
-    if os.path.exists(right_logo_path):
-        right_logo_html = (
-            f'<img src="file://{right_logo_path}" alt="Right Logo" '
-            f'style="height: 58px; width: auto; object-fit: contain;">'
-        )
-    else:
-        right_logo_html = (
-            '<div style="display:inline-block;border:1.5px solid #222;'
-            'padding:6px 12px;font-weight:bold;">NVU</div>'
-        )
-
-    if os.path.exists(left_logo_path):
-        left_logo_html = (
-            f'<img src="file://{left_logo_path}" alt="Left Logo" '
-            f'style="height: 46px; width: auto; object-fit: contain;">'
-        )
-    else:
-        left_logo_html = (
-            '<div style="font-size:9pt;font-weight:bold;">'
-            "Faculty of Oral and Dental Medicine<br>كلية طب الفم والأسنان</div>"
-        )
-
+    base_dir, right_logo_html, left_logo_html = _get_logos_html()
     is_grievance = export_mode.strip().startswith("تظلم")
 
     rows_html = ""
@@ -450,6 +495,149 @@ def build_course_pdf_bytes(
     return HTML(string=html_content, base_url=base_dir).write_pdf()
 
 
+def build_sections_multi_pdf_bytes(sections_list: list, report_type: str, include_date: bool = True) -> bytes:
+    """
+    يولّد ملف PDF واحد مدمج (كل سكشن / SubGroup في صفحة مستقلة) بدون أي روابط.
+    sections_list: list of dicts with keys: course, section, instructors, df
+    """
+    base_dir, right_logo_html, left_logo_html = _get_logos_html()
+
+    if report_type == "Logbook Delivery":
+        extra_headers = (
+            '<th style="width: 18%;">تاريخ الاستلام</th><th style="width: 24%;">التوقيع باللغة الإنجليزية</th>'
+            if include_date
+            else '<th style="width: 32%;">التوقيع باللغة الإنجليزية</th>'
+        )
+        extra_empty_cells = "<td></td><td></td>" if include_date else "<td></td>"
+        title_ar = "كشف استلام Logbook"
+    elif report_type == "Final Practical Presence":
+        extra_headers = '<th style="width: 18%;">التاريخ</th><th style="width: 24%;">الحضور / التوقيع</th>'
+        extra_empty_cells = "<td></td><td></td>"
+        title_ar = "كشف حضور العملي النهائي (Final Practical Presence)"
+    else:
+        extra_headers = '<th style="width: 22%;">الدرجة</th><th style="width: 20%;">ملاحظات</th>'
+        extra_empty_cells = "<td></td><td></td>"
+        title_ar = "كشف درجات العملي النهائي (Final Practical Grades)"
+
+    pages_html = []
+    for sec_idx, item in enumerate(sections_list):
+        course_code, course_name = split_course_code_name(item["course"])
+        sec_label = item.get("section", "")
+        inst_text = ", ".join(item.get("instructors", []))
+        df_sec = item["df"].copy()
+
+        id_col = _pick_col(df_sec, ["Code", "Student_ID", "ID"])
+        name_col = _pick_col(df_sec, ["Student Name", "Student_Name", "Name"])
+        df_sec["_sid"] = df_sec[id_col].apply(clean_id) if id_col else ""
+        df_sec["_sname"] = df_sec[name_col].fillna("").astype(str).str.strip() if name_col else ""
+        df_sec = df_sec[df_sec["_sid"] != ""].drop_duplicates(subset=["_sid"]).sort_values(by="_sid").reset_index(drop=True)
+
+        rows_html = ""
+        for idx, r in df_sec.iterrows():
+            rows_html += f"""
+            <tr>
+                <td>{idx + 1}</td>
+                <td>{html.escape(r['_sid'])}</td>
+                <td>{html.escape(r['_sname'])}</td>
+                {extra_empty_cells}
+            </tr>
+            """
+
+        page_break_cls = 'style="page-break-before: always;"' if sec_idx > 0 else ""
+        pages_html.append(f"""
+        <div class="section-page" {page_break_cls}>
+          <div class="top-header">
+            <div class="top-right">{right_logo_html}</div>
+            <div class="top-center"></div>
+            <div class="top-left">{left_logo_html}</div>
+          </div>
+          <div class="event-title">{html.escape(title_ar)}</div>
+          <table class="meta-table">
+            <tr>
+              <td class="label-cell">Subject</td>
+              <td class="val-cell">{html.escape(course_name or item['course'])}</td>
+              <td class="label-cell">Code</td>
+              <td class="val-cell">{html.escape(course_code)}</td>
+            </tr>
+            <tr>
+              <td class="label-cell">Section</td>
+              <td class="val-cell">{html.escape(sec_label)}</td>
+              <td class="label-cell">Students</td>
+              <td class="val-cell">{len(df_sec)}</td>
+            </tr>
+            <tr>
+              <td class="label-cell">Staff</td>
+              <td class="val-cell" colspan="3">{html.escape(inst_text)}</td>
+            </tr>
+          </table>
+          <table class="students-table">
+            <thead>
+              <tr>
+                <th style="width: 6%;">#</th>
+                <th style="width: 15%;">ID</th>
+                <th style="width: 37%;">اسم الطالب</th>
+                {extra_headers}
+              </tr>
+            </thead>
+            <tbody>
+              {rows_html}
+            </tbody>
+          </table>
+          <div class="sig-footer">
+            <div class="sig-right">توقيع عضو هيئة التدريس / الهيئة المعاونة</div>
+            <div class="sig-left">يعتمد ، رئيس القسم</div>
+          </div>
+        </div>
+        """)
+
+    full_html = f"""<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<style>
+  *, *::before, *::after {{ box-sizing: border-box; }}
+  @page {{ size: A4; margin: 12mm 12mm; background-color: #ffffff; }}
+  body {{
+    margin: 0; padding: 0;
+    font-family: 'Noto Sans Arabic', 'Noto Naskh Arabic', Arial, sans-serif;
+    color: #111111; background-color: #ffffff; font-size: 10pt; line-height: 1.4;
+  }}
+  .top-header {{ display: table; width: 100%; margin-bottom: 6px; }}
+  .top-right {{ display: table-cell; width: 25%; text-align: right; vertical-align: middle; }}
+  .top-center {{ display: table-cell; width: 35%; text-align: center; vertical-align: middle; }}
+  .top-left {{ display: table-cell; width: 40%; text-align: left; vertical-align: middle; }}
+  .event-title {{
+    text-align: center; font-family: 'Noto Kufi Arabic', 'Noto Sans Arabic', sans-serif;
+    font-size: 13pt; font-weight: bold; margin: 6px 0 10px 0;
+  }}
+  table.meta-table {{ width: 100%; border-collapse: collapse; margin-bottom: 10px; direction: ltr; }}
+  table.meta-table td {{ border: 1px solid #1a1a1a; padding: 5px 8px; text-align: center; font-size: 9.5pt; }}
+  table.meta-table td.label-cell {{ font-weight: bold; width: 14%; background-color: #f3f4f6; }}
+  table.meta-table td.val-cell {{ font-weight: bold; }}
+  table.students-table {{ width: 100%; border-collapse: collapse; margin-bottom: 14px; }}
+  table.students-table th, table.students-table td {{
+    border: 1px solid #1a1a1a; padding: 5px 7px; text-align: center; font-size: 9.5pt;
+  }}
+  table.students-table th {{
+    font-family: 'Noto Kufi Arabic', 'Noto Sans Arabic', sans-serif;
+    background-color: #eceff1; font-weight: bold;
+  }}
+  tr {{ page-break-inside: avoid; }}
+  .sig-footer {{
+    display: table; width: 100%; margin-top: 18px;
+    font-family: 'Noto Kufi Arabic', 'Noto Sans Arabic', sans-serif; font-weight: bold; font-size: 10pt;
+  }}
+  .sig-right {{ display: table-cell; text-align: center; width: 50%; }}
+  .sig-left {{ display: table-cell; text-align: center; width: 50%; }}
+</style>
+</head>
+<body>
+{"".join(pages_html)}
+</body>
+</html>"""
+    return HTML(string=full_html, base_url=base_dir).write_pdf()
+
+
 if "authed" not in st.session_state:
     st.session_state.authed = False
 
@@ -471,11 +659,12 @@ if st.button("تسجيل خروج"):
     st.session_state.authed = False
     st.rerun()
 
-tab1, tab2, tab3, tab4 = st.tabs([
+tab1, tab2, tab3, tab4, tab5 = st.tabs([
     "⚙️ الإعدادات والتقديم",
     "📤 رفع الإكسيل",
     "📊 متابعة المرشدين",
     "🖨️ تصدير PDF و Excel",
+    "📋 كشوف السكاشن والـ Subgroups",
 ])
 
 with tab1:
@@ -510,17 +699,17 @@ with tab1:
 with tab2:
     c1, c2 = st.columns(2)
     with c1:
-        st.markdown("**ملف تسجيل المواد (.xlsx)**")
-        reg_file = st.file_uploader("اختر الملف", type=["xlsx"], key="reg_up")
+        st.markdown("**ملف تسجيل المواد (.xls / .xlsx)**")
+        reg_file = st.file_uploader("اختر الملف", type=["xls", "xlsx"], key="reg_up")
         if reg_file and st.button("تحديث المواد"):
             df_reg = parse_registration_excel(reg_file)
             if not df_reg.empty:
                 replace_sheet("Registrations_Data", [df_reg.columns.tolist()] + df_reg.values.tolist())
-            st.success(f"تم تحديث {len(df_reg)} سجل.")
+            st.success(f"تم تحديث {len(df_reg)} سجل (شامل السكاشن وأسماء المشرفين).")
 
     with c2:
-        st.markdown("**ملف المرشدين (.xlsx) — Code | Student Name | Academic Guide**")
-        adv_file = st.file_uploader("اختر الملف", type=["xlsx"], key="adv_up")
+        st.markdown("**ملف المرشدين (.xls / .xlsx) — Code | Student Name | Academic Guide**")
+        adv_file = st.file_uploader("اختر الملف", type=["xls", "xlsx"], key="adv_up")
         if adv_file and st.button("تحديث المرشدين"):
             df_adv = parse_advisors_excel(adv_file)
             if not df_adv.empty:
@@ -644,3 +833,207 @@ with tab4:
                         file_name=f"{re.sub(r'[^\w\-]+', '_', settings['event_name'])}_PDFs.zip",
                         mime="application/zip",
                     )
+
+with tab5:
+    st.subheader("توليد كشوف السكاشن والـ Subgroups (بالمادة أو باسم الدكتور)")
+
+    up_c1, up_c2 = st.columns(2)
+    with up_c1:
+        direct_reg_file = st.file_uploader(
+            "ملف تسجيل المواد (.xls / .xlsx) — اختياري لو مرفوع مسبقاً في Google Sheets",
+            type=["xls", "xlsx"],
+            key="tab5_reg_up",
+        )
+    with up_c2:
+        direct_adv_file = st.file_uploader(
+            "ملف المرشدين الأكاديميين (all advisors.xlsx) — اختياري لو مرفوع مسبقاً",
+            type=["xls", "xlsx"],
+            key="tab5_adv_up",
+        )
+
+    # تحميل قائمة المرشدين المرجعية لفصل الأسماء المتعددة بدقة
+    if direct_adv_file is not None:
+        adv_source_df = parse_advisors_excel(direct_adv_file)
+    else:
+        adv_source_df = load_df("Advisors_Data")
+
+    reference_advisors = []
+    if not adv_source_df.empty and "Advisor_Name" in adv_source_df.columns:
+        adv_map_norm = {}
+        for val in adv_source_df["Advisor_Name"].dropna():
+            clean_v = " ".join(str(val).strip().split())
+            if clean_v:
+                adv_map_norm.setdefault(normalize_name(clean_v), clean_v)
+        reference_advisors = sorted(adv_map_norm.values(), key=lambda x: x.lower())
+
+    # تحميل بيانات المواد والسكاشن
+    if direct_reg_file is not None:
+        reg_source_df = parse_registration_excel(direct_reg_file)
+    else:
+        reg_source_df = load_df("Registrations_Data")
+
+    if reg_source_df.empty:
+        st.info("ارفع ملف تسجيل المواد (.xls / .xlsx) أعلاه أو حدّثه من تبويب (رفع الإكسيل).")
+    elif "Section" not in reg_source_df.columns:
+        st.warning("البيانات المحفوظة حالياً قديمة ولا تحتوي على عمود Section/Instructors. ارفع ملف التسجيل مرة واحدة لتحديثها.")
+    else:
+        rep_c1, rep_c2 = st.columns(2)
+        with rep_c1:
+            sec_report_type = st.selectbox(
+                "نوع الكشف",
+                ["Logbook Delivery", "Final Practical Presence", "Final Practical Grades"],
+                key="tab5_rep_type",
+            )
+        with rep_c2:
+            sec_include_date = True
+            if sec_report_type == "Logbook Delivery":
+                sec_include_date = st.checkbox("إضافة خانة تاريخ الاستلام", value=True, key="tab5_inc_date")
+
+        filter_mode = st.radio(
+            "طريقة التصفية والاختيار:",
+            ["حسب اسم الدكتور / Advisor (من Academic Advising)", "حسب المادة والـ Subgroups"],
+            horizontal=True,
+            key="tab5_filter_mode",
+        )
+
+        # تجهيز هيكل السكاشن من الجدول
+        grouped_sections = []
+        for (crs, sec, inst_raw), grp_df in reg_source_df.groupby(
+            ["Course", "Section", "Instructors"], dropna=False, sort=False
+        ):
+            crs_s = str(crs).strip()
+            sec_s = str(sec).strip()
+            inst_list = split_cell_names(inst_raw, reference_advisors=reference_advisors)
+            is_sub = sec_s.lower().startswith("subgroup:")
+            sub_clean = sec_s.split(":", 1)[1].strip() if is_sub else sec_s
+            grouped_sections.append({
+                "course": crs_s,
+                "section": sec_s,
+                "sub_clean": sub_clean,
+                "is_subgroup": is_sub,
+                "instructors": inst_list,
+                "df": grp_df[["Code", "Student Name"]].drop_duplicates().reset_index(drop=True),
+            })
+
+        selected_items = []
+
+        if filter_mode.startswith("حسب اسم الدكتور"):
+            if not reference_advisors:
+                st.warning("ارفع ملف all advisors.xlsx (أو حدّث المرشدين في تبويب رفع الإكسيل) لاعتماد الأسماء منه.")
+            else:
+                sel_doc = st.selectbox("اختر اسم الدكتور / Advisor:", options=reference_advisors, key="tab5_doc_sel")
+                only_subs = st.checkbox("عرض الـ Subgroups فقط (استبعاد Group العام)", value=True, key="tab5_only_subs")
+
+                sel_doc_norm = normalize_name(sel_doc)
+                doc_sections = [
+                    item for item in grouped_sections
+                    if any(normalize_name(n) == sel_doc_norm for n in item["instructors"])
+                    and (not only_subs or item["is_subgroup"])
+                ]
+
+                if not doc_sections:
+                    st.info("لا توجد سكاشن مطابقة لهذا الاسم في البيانات الحالية.")
+                else:
+                    labels = [
+                        f"{it['course']} — {it['section']} ({len(it['df'])} طالب)"
+                        for it in doc_sections
+                    ]
+                    chosen_idxs = st.multiselect(
+                        "سكاشن الدكتور (محددة بالكامل افتراضياً):",
+                        options=list(range(len(doc_sections))),
+                        default=list(range(len(doc_sections))),
+                        format_func=lambda i: labels[i],
+                        key="tab5_doc_secs",
+                    )
+                    selected_items = [doc_sections[i] for i in chosen_idxs]
+
+        else:
+            all_courses = sorted(list({it["course"] for it in grouped_sections}))
+            chosen_courses = st.multiselect(
+                "اختر مادة أو أكثر:",
+                options=all_courses,
+                default=all_courses[:1] if all_courses else [],
+                key="tab5_courses_sel",
+            )
+            for crs in chosen_courses:
+                crs_secs = [it for it in grouped_sections if it["course"] == crs]
+                crs_subs = [it for it in crs_secs if it["is_subgroup"]]
+                target_pool = crs_subs if crs_subs else crs_secs
+
+                st.markdown(f"**{crs}**")
+                sub_mode = st.radio(
+                    f"اختيار السكاشن ({crs}):",
+                    ["All Subgroups", "تحديد Subgroups معينة"],
+                    horizontal=True,
+                    key=f"tab5_submode_{crs}",
+                )
+                if sub_mode == "All Subgroups":
+                    selected_items.extend(target_pool)
+                else:
+                    sub_names = [it["sub_clean"] for it in target_pool]
+                    picked_subs = st.multiselect(
+                        f"اختر Subgroups ({crs}):",
+                        options=sub_names,
+                        default=sub_names[:2],
+                        key=f"tab5_subpick_{crs}",
+                    )
+                    selected_items.extend([it for it in target_pool if it["sub_clean"] in picked_subs])
+
+        if selected_items:
+            st.divider()
+            st.markdown(f"**عدد الكشوف المختارة للطباعة/التصدير:** `{len(selected_items)}`")
+
+            for it in selected_items:
+                with st.expander(f"{it['course']} | {it['section']} — ({len(it['df'])} طالب)", expanded=False):
+                    st.caption(f"المشرفون: {', '.join(it['instructors'])}")
+                    st.dataframe(it["df"], use_container_width=True, hide_index=True)
+
+            exp_c1, exp_c2 = st.columns(2)
+            with exp_c1:
+                if st.button("🖨️ توليد ملف PDF واحد مدمج لكل السكاشن المختارة", type="primary", key="tab5_gen_pdf"):
+                    merged_pdf = build_sections_multi_pdf_bytes(
+                        selected_items,
+                        report_type=sec_report_type,
+                        include_date=sec_include_date,
+                    )
+                    st.download_button(
+                        "📥 تحميل ملف الـ PDF المدمج",
+                        data=merged_pdf,
+                        file_name=f"{sec_report_type.replace(' ', '_')}_Sections.pdf",
+                        mime="application/pdf",
+                        key="tab5_dl_pdf",
+                    )
+
+            with exp_c2:
+                excel_out = io.BytesIO()
+                with pd.ExcelWriter(excel_out, engine="openpyxl") as writer:
+                    used_names = set()
+                    for idx_it, it in enumerate(selected_items):
+                        c_code, _ = split_course_code_name(it["course"])
+                        raw_tab = f"{c_code}_{it['sub_clean']}".strip("_") or f"Sheet_{idx_it+1}"
+                        safe_tab = re.sub(r"[\[\]\:\*\?\/\\]", "_", raw_tab)[:31]
+                        if safe_tab in used_names:
+                            safe_tab = f"{safe_tab[:27]}_{idx_it+1}"
+                        used_names.add(safe_tab)
+
+                        df_ex = it["df"].copy()
+                        df_ex.insert(0, "#", range(1, len(df_ex) + 1))
+                        df_ex.rename(columns={"Code": "ID", "Student Name": "اسم الطالب"}, inplace=True)
+                        if sec_report_type == "Logbook Delivery":
+                            if sec_include_date:
+                                df_ex["تاريخ الاستلام"] = ""
+                            df_ex["التوقيع باللغة الإنجليزية"] = ""
+                        elif sec_report_type == "Final Practical Presence":
+                            df_ex["التاريخ"] = ""
+                            df_ex["الحضور / التوقيع"] = ""
+                        else:
+                            df_ex["الدرجة"] = ""
+                        df_ex.to_excel(writer, sheet_name=safe_tab, index=False)
+
+                st.download_button(
+                    "📥 تحميل ملف Excel (كل سكشن في شيت)",
+                    data=excel_out.getvalue(),
+                    file_name=f"{sec_report_type.replace(' ', '_')}_Sections.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    key="tab5_dl_excel",
+                )
