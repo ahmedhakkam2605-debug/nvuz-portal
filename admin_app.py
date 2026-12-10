@@ -204,7 +204,7 @@ def load_pinned_meta(force_reload: bool = False) -> dict:
   return meta
 
 
-def set_pinned_meta(slot_key: str, info: dict | None):
+def set_pinned_meta(slot_key: str, info: dict = None):
   current = load_pinned_meta(force_reload=False)
   if info is None:
     current.pop(slot_key, None)
@@ -1671,7 +1671,6 @@ with t_audit:
         set_pinned_meta("actual_registrations", None)
         st.rerun()
       actual_all_df = pinned_actual_df.copy()
-      # تحديث أسماء المرشدين في حالة تثبيت ملف مرشدين لاحقاً
       if advisor_map:
         actual_all_df["Advisor_Name"] = actual_all_df.apply(
             lambda r: (
@@ -1765,7 +1764,6 @@ with t_audit:
           int(audit_res_df["Severity"].isin(["High", "Critical"]).sum()),
       )
 
-      # Email Alert Bar
       al_col1, al_col2 = st.columns([2.2, 1.2])
       with al_col1:
         auto_email_chk = st.checkbox(
