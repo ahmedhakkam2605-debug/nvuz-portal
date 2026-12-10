@@ -154,6 +154,135 @@ def replace_sheet(sheet_name: str, rows: list):
   _cached_get_all.clear()
 
 
+# ---------------- Pinned Files Persistence (Across Sessions) ----------------
+
+PINNED_META_HEADERS = [
+    "Slot_Key",
+    "File_Name",
+    "Uploaded_At",
+    "Rows_Count",
+    "Students_Count",
+]
+
+ADVISORS_SHEET_HEADERS = [
+    "Student_ID",
+    "Student_Name",
+    "Advisor_Name",
+]
+
+ACTUAL_REG_HEADERS = [
+    "Source_File",
+    "Sheet",
+    "Advisor_Name",
+    "Student_ID",
+    "Student_Name",
+    "Course_Code",
+    "Course_Name",
+    "Actual_Grp",
+    "Actual_SubGrp",
+    "Reg_Date",
+]
+
+
+def load_pinned_meta(force_reload: bool = False) -> dict:
+  if not force_reload and "pinned_meta_state" in st.session_state:
+    return dict(st.session_state.pinned_meta_state)
+
+  df = load_df("Pinned_Files")
+  meta = {}
+  if df is not None and not df.empty and "Slot_Key" in df.columns:
+    for _, r in df.iterrows():
+      k = str(r.get("Slot_Key", "")).strip()
+      if k:
+        meta[k] = {
+            "File_Name": str(r.get("File_Name", "")).strip(),
+            "Uploaded_At": str(r.get("Uploaded_At", "")).strip(),
+            "Rows_Count": str(r.get("Rows_Count", "")).strip(),
+            "Students_Count": str(r.get("Students_Count", "")).strip(),
+        }
+  st.session_state.pinned_meta_state = dict(meta)
+  return meta
+
+
+def set_pinned_meta(slot_key: str, info: dict | None):
+  current = load_pinned_meta(force_reload=False)
+  if info is None:
+    current.pop(slot_key, None)
+  else:
+    current[slot_key] = info
+
+  rows = [PINNED_META_HEADERS]
+  for k, v in current.items():
+    rows.append([
+        k,
+        v.get("File_Name", ""),
+        v.get("Uploaded_At", ""),
+        v.get("Rows_Count", ""),
+        v.get("Students_Count", ""),
+    ])
+  replace_sheet("Pinned_Files", rows)
+  st.session_state.pinned_meta_state = dict(current)
+
+
+def save_advisors_df(df: pd.DataFrame):
+  clean_df = df.copy()
+  for col in ADVISORS_SHEET_HEADERS:
+    if col not in clean_df.columns:
+      clean_df[col] = ""
+  clean_df = clean_df[ADVISORS_SHEET_HEADERS].fillna("")
+  rows = [ADVISORS_SHEET_HEADERS] + clean_df.values.tolist()
+  replace_sheet("Advisors_Data", rows)
+  st.session_state.advisors_df_state = clean_df.copy()
+
+
+def load_advisors_cached(force_reload: bool = False) -> pd.DataFrame:
+  if not force_reload and "advisors_df_state" in st.session_state:
+    return st.session_state.advisors_df_state.copy()
+  df = load_df("Advisors_Data")
+  if df is None or df.empty:
+    res = pd.DataFrame(columns=ADVISORS_SHEET_HEADERS)
+  else:
+    out = df.copy()
+    for col in ADVISORS_SHEET_HEADERS:
+      if col not in out.columns:
+        out[col] = ""
+    out["Student_ID"] = out["Student_ID"].apply(clean_id)
+    res = out[out["Student_ID"] != ""][ADVISORS_SHEET_HEADERS].reset_index(
+        drop=True
+    )
+  st.session_state.advisors_df_state = res.copy()
+  return res.copy()
+
+
+def save_actual_reg_df(df: pd.DataFrame):
+  clean_df = df.copy()
+  for col in ACTUAL_REG_HEADERS:
+    if col not in clean_df.columns:
+      clean_df[col] = ""
+  clean_df = clean_df[ACTUAL_REG_HEADERS].fillna("")
+  rows = [ACTUAL_REG_HEADERS] + clean_df.values.tolist()
+  replace_sheet("Actual_Registrations", rows)
+  st.session_state.actual_reg_df_state = clean_df.copy()
+
+
+def load_actual_reg_cached(force_reload: bool = False) -> pd.DataFrame:
+  if not force_reload and "actual_reg_df_state" in st.session_state:
+    return st.session_state.actual_reg_df_state.copy()
+  df = load_df("Actual_Registrations")
+  if df is None or df.empty:
+    res = pd.DataFrame(columns=ACTUAL_REG_HEADERS)
+  else:
+    out = df.copy()
+    for col in ACTUAL_REG_HEADERS:
+      if col not in out.columns:
+        out[col] = ""
+    out["Student_ID"] = out["Student_ID"].apply(clean_id)
+    out["Course_Code"] = out["Course_Code"].apply(format_code_spaced)
+    res = out[out["Student_ID"] != ""][ACTUAL_REG_HEADERS].reset_index(drop=True)
+  st.session_state.actual_reg_df_state = res.copy()
+  return res.copy()
+
+
 # ---------------- Student Course History Engine ----------------
 
 HISTORY_HEADERS = [
@@ -268,7 +397,6 @@ def parse_uploaded_history_file(
       raw[cgpa_col].fillna("").astype(str).str.strip() if cgpa_col else ""
   )
 
-  # تجاهل الصفوف التي لا تحتوي على كود طالب أو كود مقرر أو تقدير فعلي
   work = work[
       (work["Student_ID"] != "")
       & (work["_ck"] != "")
@@ -287,9 +415,7 @@ def parse_uploaded_history_file(
     grades_list = gdf["Grade_Norm"].tolist()
     ever_passed = any(g in PASSED_GRADES_SET for g in grades_list)
 
-    best_grade = max(
-        grades_list, key=lambda g: GRADE_RANK_MAP.get(g, -1)
-    )
+    best_grade = max(grades_list, key=lambda g: GRADE_RANK_MAP.get(g, -1))
     terms = [x for x in gdf["Term_Label"] if x]
     cgpas = [x for x in gdf["CGPA_Val"] if x and x.lower() != "nan"]
 
@@ -384,7 +510,12 @@ def load_alert_settings() -> dict:
       "smtp_port": get_secret("smtp_port", "587"),
   }
   df = load_df("Alert_Settings")
-  if df is not None and not df.empty and "Key" in df.columns and "Value" in df.columns:
+  if (
+      df is not None
+      and not df.empty
+      and "Key" in df.columns
+      and "Value" in df.columns
+  ):
     for _, r in df.iterrows():
       k = str(r.get("Key", "")).strip()
       v = str(r.get("Value", "")).strip()
@@ -1444,6 +1575,9 @@ with h2:
     _cached_get_all.clear()
     st.session_state.pop("curr_df_state", None)
     st.session_state.pop("history_df_state", None)
+    st.session_state.pop("pinned_meta_state", None)
+    st.session_state.pop("advisors_df_state", None)
+    st.session_state.pop("actual_reg_df_state", None)
     st.rerun()
 with h3:
   if st.button("تسجيل خروج"):
@@ -1453,7 +1587,9 @@ with h3:
 curriculum_df = load_curriculum_df(force_reload=False)
 history_df = load_history_df(force_reload=False)
 passed_courses_lookup = build_passed_courses_lookup(history_df)
-advisors_df = load_df("Advisors_Data")
+pinned_meta = load_pinned_meta(force_reload=False)
+advisors_df = load_advisors_cached(force_reload=False)
+pinned_actual_df = load_actual_reg_cached(force_reload=False)
 proposed_df = load_df("Proposed_Plans")
 if not proposed_df.empty and "Plan_Status" not in proposed_df.columns:
   proposed_df["Plan_Status"] = "Locked"
@@ -1467,35 +1603,50 @@ t_audit, t_history, t_settings, t_plans = st.tabs([
 ])
 
 with t_audit:
+  adv_pin = pinned_meta.get("advisors_file")
+  reg_pin = pinned_meta.get("actual_registrations")
+
   u_col1, u_col2 = st.columns([1.2, 1.8])
   with u_col1:
-    uploaded_adv_xl = st.file_uploader(
-        "ملف توزيع المرشدين (all advisors.xlsx):",
-        type=["xlsx", "xls"],
-        key="adm_adv_xl",
-    )
-  with u_col2:
-    uploaded_reg_files = st.file_uploader(
-        "ملفات تسجيل المقررات الفعلية (CoursesRegisterations.xls/.xlsx أو"
-        " RegisteredCourses.pdf):",
-        type=["xls", "xlsx", "pdf"],
-        accept_multiple_files=True,
-        key="adm_reg_files",
-    )
+    if adv_pin and not advisors_df.empty:
+      st.success(
+          f"📌 **ملف المرشدين مثبّت:** `{adv_pin.get('File_Name', 'Advisors_Data')}` "
+          f"({adv_pin.get('Students_Count', len(advisors_df))} طالب | {adv_pin.get('Uploaded_At', '—')})"
+      )
+      if st.button("🗑️ فك تثبيت ملف المرشدين", key="unpin_adv_btn"):
+        save_advisors_df(pd.DataFrame(columns=ADVISORS_SHEET_HEADERS))
+        set_pinned_meta("advisors_file", None)
+        st.rerun()
+    else:
+      uploaded_adv_xl = st.file_uploader(
+          "ملف توزيع المرشدين (all advisors.xlsx):",
+          type=["xlsx", "xls"],
+          key="adm_adv_xl",
+      )
+      if uploaded_adv_xl is not None:
+        df_adv_up = parse_advisors_excel(uploaded_adv_xl.getvalue())
+        if not df_adv_up.empty:
+          if st.button(
+              "📌 تثبيت وحفظ ملف المرشدين بين الجلسات",
+              key="pin_adv_btn",
+              type="primary",
+          ):
+            save_advisors_df(df_adv_up)
+            set_pinned_meta(
+                "advisors_file",
+                {
+                    "File_Name": uploaded_adv_xl.name,
+                    "Uploaded_At": datetime.now().strftime("%Y-%m-%d %H:%M"),
+                    "Rows_Count": str(len(df_adv_up)),
+                    "Students_Count": str(len(df_adv_up)),
+                },
+            )
+            st.success("✅ تم تثبيت ملف المرشدين بنجاح.")
+            st.rerun()
 
   advisor_map = {}
   if not advisors_df.empty and "Student_ID" in advisors_df.columns:
     for _, ar in advisors_df.iterrows():
-      sid_k = clean_id(ar.get("Student_ID", ""))
-      if sid_k:
-        advisor_map[sid_k] = {
-            "Advisor_Name": str(ar.get("Advisor_Name", "")).strip(),
-            "Student_Name": str(ar.get("Student_Name", "")).strip(),
-        }
-
-  if uploaded_adv_xl:
-    df_adv_up = parse_advisors_excel(uploaded_adv_xl.getvalue())
-    for _, ar in df_adv_up.iterrows():
       sid_k = clean_id(ar.get("Student_ID", ""))
       if sid_k:
         advisor_map[sid_k] = {
@@ -1508,135 +1659,188 @@ with t_audit:
       for k, v in advisor_map.items()
   )
 
-  if uploaded_reg_files:
-    all_parsed = []
-    for up_f in uploaded_reg_files:
-      if up_f.name.lower().endswith(".pdf"):
-        df_p = parse_nvu_registered_pdf(
-            up_f.getvalue(), up_f.name, advisor_items=adv_items_tuple
-        )
-      else:
-        df_p = parse_courses_registrations_excel(
-            up_f.getvalue(), up_f.name, advisor_items=adv_items_tuple
-        )
-      if not df_p.empty:
-        all_parsed.append(df_p)
-
-    if all_parsed:
-      actual_all_df = pd.concat(all_parsed, ignore_index=True).drop_duplicates(
-          subset=["Student_ID", "Course_Code"]
+  actual_all_df = pd.DataFrame()
+  with u_col2:
+    if reg_pin and not pinned_actual_df.empty:
+      st.success(
+          f"📌 **ملفات التسجيل الفعلي مثبّتة:** `{reg_pin.get('File_Name', 'Actual_Registrations')}` "
+          f"({reg_pin.get('Rows_Count', len(pinned_actual_df))} سجل | {reg_pin.get('Uploaded_At', '—')})"
       )
-      adv_options = ["الكل"] + sorted(
-          {
-              str(x).strip()
-              for x in pd.concat([
-                  actual_all_df.get("Advisor_Name", pd.Series(dtype=str)),
-                  proposed_df.get("Advisor_Name", pd.Series(dtype=str)),
-              ]).dropna()
-              if str(x).strip()
-          },
-          key=lambda s: s.lower(),
-      )
-      sel_adv_audit = st.selectbox("فلترة حسب المرشد:", options=adv_options)
-      audit_res_df = run_plan_vs_actual_audit(
-          proposed_df=proposed_df,
-          actual_df=actual_all_df,
-          curriculum_df=curriculum_df,
-          advisor_filter=sel_adv_audit,
-          advisor_map=advisor_map,
-          passed_lookup=passed_courses_lookup,
-      )
-      if not audit_res_df.empty:
-        violations_df = audit_res_df[audit_res_df["Severity"] != "OK"].copy()
-
-        m1, m2, m3, m4 = st.columns(4)
-        m1.metric("إجمالي السجلات", len(audit_res_df))
-        m2.metric("✅ مطابق", int((audit_res_df["Severity"] == "OK").sum()))
-        m3.metric(
-            "⚠️ اختلاف Lab/Group",
-            int((audit_res_df["Severity"] == "Medium").sum()),
+      if st.button("🗑️ فك تثبيت ملفات التسجيل الفعلي", key="unpin_reg_btn"):
+        save_actual_reg_df(pd.DataFrame(columns=ACTUAL_REG_HEADERS))
+        set_pinned_meta("actual_registrations", None)
+        st.rerun()
+      actual_all_df = pinned_actual_df.copy()
+      # تحديث أسماء المرشدين في حالة تثبيت ملف مرشدين لاحقاً
+      if advisor_map:
+        actual_all_df["Advisor_Name"] = actual_all_df.apply(
+            lambda r: (
+                str(r.get("Advisor_Name", "")).strip()
+                or advisor_map.get(clean_id(r.get("Student_ID", "")), {}).get(
+                    "Advisor_Name", ""
+                )
+            ),
+            axis=1,
         )
-        m4.metric(
-            "🚨 مخالفات / لاب أو مقرر مقفول",
-            int(audit_res_df["Severity"].isin(["High", "Critical"]).sum()),
-        )
-
-        # Email Alert Bar
-        al_col1, al_col2 = st.columns([2.2, 1.2])
-        with al_col1:
-          auto_email_chk = st.checkbox(
-              "إرسال تنبيه إيميل تلقائياً عند وجود مخالفات/اختلافات",
-              value=(
-                  str(alert_cfg.get("alerts_enabled", "Yes")).lower()
-                  in ("yes", "true", "1")
-              ),
-          )
-          st.caption(
-              f"إيميل الإرسال: `{alert_cfg.get('sender_email') or 'غير محدد'}` ← المستقبل: `{alert_cfg.get('recipient_email') or 'غير محدد'}`"
-          )
-        with al_col2:
-          if st.button("📧 إرسال Alerts للمخالفات الآن", type="primary"):
-            ok_s, msg_s = send_violation_email_alert(
-                violations_df, alert_cfg, scope_label=f"المرشد: {sel_adv_audit}"
+    else:
+      uploaded_reg_files = st.file_uploader(
+          "ملفات تسجيل المقررات الفعلية (CoursesRegisterations.xls/.xlsx أو"
+          " RegisteredCourses.pdf):",
+          type=["xls", "xlsx", "pdf"],
+          accept_multiple_files=True,
+          key="adm_reg_files",
+      )
+      if uploaded_reg_files:
+        all_parsed = []
+        for up_f in uploaded_reg_files:
+          if up_f.name.lower().endswith(".pdf"):
+            df_p = parse_nvu_registered_pdf(
+                up_f.getvalue(), up_f.name, advisor_items=adv_items_tuple
             )
-            if ok_s:
-              st.success(msg_s)
-            else:
-              st.error(msg_s)
+          else:
+            df_p = parse_courses_registrations_excel(
+                up_f.getvalue(), up_f.name, advisor_items=adv_items_tuple
+            )
+          if not df_p.empty:
+            all_parsed.append(df_p)
 
-        sig_key = f"{sel_adv_audit}|{len(violations_df)}|{','.join(violations_df['Student_ID'].astype(str) + ':' + violations_df['Course_Code'].astype(str))}"
-        if (
-            auto_email_chk
-            and not violations_df.empty
-            and st.session_state.get("last_sent_alert_sig") != sig_key
-        ):
-          ok_a, msg_a = send_violation_email_alert(
+        if all_parsed:
+          actual_all_df = pd.concat(
+              all_parsed, ignore_index=True
+          ).drop_duplicates(subset=["Student_ID", "Course_Code"])
+          joined_names = ", ".join([f.name for f in uploaded_reg_files])
+          if st.button(
+              "📌 تثبيت وحفظ ملفات التسجيل الفعلي بين الجلسات",
+              key="pin_reg_btn",
+              type="primary",
+          ):
+            save_actual_reg_df(actual_all_df)
+            set_pinned_meta(
+                "actual_registrations",
+                {
+                    "File_Name": joined_names,
+                    "Uploaded_At": datetime.now().strftime("%Y-%m-%d %H:%M"),
+                    "Rows_Count": str(len(actual_all_df)),
+                    "Students_Count": str(
+                        actual_all_df["Student_ID"].nunique()
+                    ),
+                },
+            )
+            st.success("✅ تم تثبيت ملفات التسجيل الفعلي بنجاح.")
+            st.rerun()
+
+  if not actual_all_df.empty:
+    adv_options = ["الكل"] + sorted(
+        {
+            str(x).strip()
+            for x in pd.concat([
+                actual_all_df.get("Advisor_Name", pd.Series(dtype=str)),
+                proposed_df.get("Advisor_Name", pd.Series(dtype=str)),
+            ]).dropna()
+            if str(x).strip()
+        },
+        key=lambda s: s.lower(),
+    )
+    sel_adv_audit = st.selectbox("فلترة حسب المرشد:", options=adv_options)
+    audit_res_df = run_plan_vs_actual_audit(
+        proposed_df=proposed_df,
+        actual_df=actual_all_df,
+        curriculum_df=curriculum_df,
+        advisor_filter=sel_adv_audit,
+        advisor_map=advisor_map,
+        passed_lookup=passed_courses_lookup,
+    )
+    if not audit_res_df.empty:
+      violations_df = audit_res_df[audit_res_df["Severity"] != "OK"].copy()
+
+      m1, m2, m3, m4 = st.columns(4)
+      m1.metric("إجمالي السجلات", len(audit_res_df))
+      m2.metric("✅ مطابق", int((audit_res_df["Severity"] == "OK").sum()))
+      m3.metric(
+          "⚠️ اختلاف Lab/Group",
+          int((audit_res_df["Severity"] == "Medium").sum()),
+      )
+      m4.metric(
+          "🚨 مخالفات / لاب أو مقرر مقفول",
+          int(audit_res_df["Severity"].isin(["High", "Critical"]).sum()),
+      )
+
+      # Email Alert Bar
+      al_col1, al_col2 = st.columns([2.2, 1.2])
+      with al_col1:
+        auto_email_chk = st.checkbox(
+            "إرسال تنبيه إيميل تلقائياً عند وجود مخالفات/اختلافات",
+            value=(
+                str(alert_cfg.get("alerts_enabled", "Yes")).lower()
+                in ("yes", "true", "1")
+            ),
+        )
+        st.caption(
+            f"إيميل الإرسال: `{alert_cfg.get('sender_email') or 'غير محدد'}` ← المستقبل: `{alert_cfg.get('recipient_email') or 'غير محدد'}`"
+        )
+      with al_col2:
+        if st.button("📧 إرسال Alerts للمخالفات الآن", type="primary"):
+          ok_s, msg_s = send_violation_email_alert(
               violations_df, alert_cfg, scope_label=f"المرشد: {sel_adv_audit}"
           )
-          st.session_state.last_sent_alert_sig = sig_key
-          if ok_a:
-            st.info(f"🔔 {msg_a}")
+          if ok_s:
+            st.success(msg_s)
           else:
-            st.warning(f"⚠️ {msg_a}")
+            st.error(msg_s)
 
-        only_diff = st.checkbox("عرض الاختلافات فقط", value=False)
-        shown = violations_df if only_diff else audit_res_df
-        st.dataframe(shown, use_container_width=True, hide_index=True)
+      sig_key = f"{sel_adv_audit}|{len(violations_df)}|{','.join(violations_df['Student_ID'].astype(str) + ':' + violations_df['Course_Code'].astype(str))}"
+      if (
+          auto_email_chk
+          and not violations_df.empty
+          and st.session_state.get("last_sent_alert_sig") != sig_key
+      ):
+        ok_a, msg_a = send_violation_email_alert(
+            violations_df, alert_cfg, scope_label=f"المرشد: {sel_adv_audit}"
+        )
+        st.session_state.last_sent_alert_sig = sig_key
+        if ok_a:
+          st.info(f"🔔 {msg_a}")
+        else:
+          st.warning(f"⚠️ {msg_a}")
 
-        dl1, dl2 = st.columns(2)
-        with dl1:
-          xl_buf = io.BytesIO()
-          with pd.ExcelWriter(xl_buf, engine="openpyxl") as writer:
-            audit_res_df.to_excel(
-                writer, index=False, sheet_name="Audit_Comparison"
-            )
-            actual_all_df.to_excel(
-                writer, index=False, sheet_name="Extracted_Registrations"
-            )
-          st.download_button(
-              "📥 تحميل التقرير (Excel)",
-              data=xl_buf.getvalue(),
-              file_name="Plan_vs_Registration_Audit.xlsx",
-              mime=(
-                  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-              ),
+      only_diff = st.checkbox("عرض الاختلافات فقط", value=False)
+      shown = violations_df if only_diff else audit_res_df
+      st.dataframe(shown, use_container_width=True, hide_index=True)
+
+      dl1, dl2 = st.columns(2)
+      with dl1:
+        xl_buf = io.BytesIO()
+        with pd.ExcelWriter(xl_buf, engine="openpyxl") as writer:
+          audit_res_df.to_excel(
+              writer, index=False, sheet_name="Audit_Comparison"
           )
-        with dl2:
-          pdf_rep = build_audit_pdf_bytes(
-              shown, title_label=f"المرشد: {sel_adv_audit}"
+          actual_all_df.to_excel(
+              writer, index=False, sheet_name="Extracted_Registrations"
           )
-          st.download_button(
-              "📄 تحميل التقرير (PDF)",
-              data=pdf_rep,
-              file_name="Plan_vs_Registration_Audit.pdf",
-              mime="application/pdf",
-          )
+        st.download_button(
+            "📥 تحميل التقرير (Excel)",
+            data=xl_buf.getvalue(),
+            file_name="Plan_vs_Registration_Audit.xlsx",
+            mime=(
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            ),
+        )
+      with dl2:
+        pdf_rep = build_audit_pdf_bytes(
+            shown, title_label=f"المرشد: {sel_adv_audit}"
+        )
+        st.download_button(
+            "📄 تحميل التقرير (PDF)",
+            data=pdf_rep,
+            file_name="Plan_vs_Registration_Audit.pdf",
+            mime="application/pdf",
+        )
 
 with t_history:
   st.markdown("### 📚 حالة المقررات السابقة للطلاب (المغلقة في التسجيل vs المفتوحة)")
   if history_df.empty:
     st.info(
-        "لا يوجد سجل تاريخي مرفوع بعد. ارفع ملف `students_course_history.csv` من تبويب **Settings** ليتم قفل المواد المجتازة تلقائياً."
+        "لا يوجد سجل تاريخي مرفوع بعد. ارفع ملف `students_course_history.csv` من تبويب **Settings** ليتم تثبيته وقفل المواد المجتازة تلقائياً."
     )
   else:
     hm1, hm2, hm3 = st.columns(3)
@@ -1666,7 +1870,6 @@ with t_history:
         st.warning("لم يتم العثور على طالب مطابق.")
       else:
         st.dataframe(sub_h, use_container_width=True, hide_index=True)
-        # عرض المقررات المتبقية من اللائحة التي لم يجتزها الطالب بعد
         first_sid = sub_h.iloc[0]["Student_ID"]
         locked_set = set(passed_courses_lookup.get(first_sid, {}).keys())
         open_curr_df = curriculum_df[
@@ -1680,39 +1883,73 @@ with t_history:
       st.dataframe(history_df.head(100), use_container_width=True, hide_index=True)
 
 with t_settings:
-  st.markdown("### 📚 رفع وتحديث السجل التاريخي للطلاب (`students_course_history.csv`)")
-  st.caption(
-      "عند رفع الملف هنا، يتم حفظ حالة كل مقرر في شيت `Student_History` بحيث تُغلق المواد الناجحة (`A+` إلى `D` و`PASS`) تلقائياً ولا تظهر في صفحة التسجيل."
-  )
-  up_hist_file = st.file_uploader(
-      "ارفع ملف السجل التاريخي (students_course_history.csv أو .xlsx):",
-      type=["csv", "xlsx", "xls"],
-      key="up_hist_file_key",
-  )
-  if up_hist_file is not None:
-    parsed_hist = parse_uploaded_history_file(
-        up_hist_file.getvalue(), up_hist_file.name
+  hist_pin = pinned_meta.get("student_history")
+  st.markdown("### 📚 رفع وتثبيت السجل التاريخي للطلاب (`students_course_history.csv`)")
+  if (hist_pin and not history_df.empty) or (
+      not hist_pin and not history_df.empty
+  ):
+    pin_fname = (
+        hist_pin.get("File_Name", "Student_History")
+        if hist_pin
+        else "Student_History (محفوظ في Sheets)"
     )
-    if parsed_hist.empty:
-      st.error("تعذر قراءة بيانات صالحة من الملف المرفوع.")
-    else:
-      st.info(
-          f"تم تحليل السجل: **{parsed_hist['Student_ID'].nunique()}** طالب | "
-          f"**{int((parsed_hist['Is_Passed'] == 'Yes').sum())}** مقرر مجتاز (سيُغلق) | "
-          f"**{int((parsed_hist['Is_Passed'] == 'No').sum())}** مقرر غير مجتاز (سيبقى متاحاً)."
+    pin_date = hist_pin.get("Uploaded_At", "—") if hist_pin else "—"
+    st.success(
+        f"📌 **الملف مثبّت ومقفول بين الجلسات:** `{pin_fname}` "
+        f"| **السجلات:** {len(history_df)} "
+        f"| **الطلاب:** {history_df['Student_ID'].nunique()} "
+        f"| **تاريخ التثبيت:** {pin_date}"
+    )
+    if st.button(
+        "🗑️ فك تثبيت وحذف السجل التاريخي (لرفع ملف جديد)",
+        key="unpin_hist_btn",
+    ):
+      save_history_df(pd.DataFrame(columns=HISTORY_HEADERS))
+      set_pinned_meta("student_history", None)
+      st.warning("تم فك تثبيت السجل التاريخي وحذفه. يمكنك الآن رفع ملف جديد.")
+      st.rerun()
+  else:
+    st.caption(
+        "ارفع الملف مرة واحدة وسيتم تثبيته وحفظه في Google Sheets ليبقى مفعّلاً ومقفولاً في الجلسات القادمة حتى تقوم بإزالته بنفسك."
+    )
+    up_hist_file = st.file_uploader(
+        "ارفع ملف السجل التاريخي (students_course_history.csv أو .xlsx):",
+        type=["csv", "xlsx", "xls"],
+        key="up_hist_file_key",
+    )
+    if up_hist_file is not None:
+      parsed_hist = parse_uploaded_history_file(
+          up_hist_file.getvalue(), up_hist_file.name
       )
-      st.dataframe(
-          parsed_hist.head(15), use_container_width=True, hide_index=True
-      )
-      if st.button(
-          "💾 حفظ السجل التاريخي وقفل المواد المجتازة في Sheets",
-          type="primary",
-      ):
-        save_history_df(parsed_hist)
-        st.success(
-            "✅ تم حفظ السجل التاريخي في شيت `Student_History` وتحديث قائمة المواد المغلقة."
+      if parsed_hist.empty:
+        st.error("تعذر قراءة بيانات صالحة من الملف المرفوع.")
+      else:
+        st.info(
+            f"تم تحليل السجل: **{parsed_hist['Student_ID'].nunique()}** طالب | "
+            f"**{int((parsed_hist['Is_Passed'] == 'Yes').sum())}** مقرر مجتاز (سيُغلق) | "
+            f"**{int((parsed_hist['Is_Passed'] == 'No').sum())}** مقرر غير مجتاز (سيبقى متاحاً)."
         )
-        st.rerun()
+        st.dataframe(
+            parsed_hist.head(15), use_container_width=True, hide_index=True
+        )
+        if st.button(
+            "📌 تثبيت وحفظ السجل التاريخي في Sheets",
+            type="primary",
+        ):
+          save_history_df(parsed_hist)
+          set_pinned_meta(
+              "student_history",
+              {
+                  "File_Name": up_hist_file.name,
+                  "Uploaded_At": datetime.now().strftime("%Y-%m-%d %H:%M"),
+                  "Rows_Count": str(len(parsed_hist)),
+                  "Students_Count": str(parsed_hist["Student_ID"].nunique()),
+              },
+          )
+          st.success(
+              "✅ تم تثبيت السجل التاريخي في شيت `Student_History` وسيبقى محفوظاً في الجلسات القادمة."
+          )
+          st.rerun()
 
   st.divider()
   st.markdown("### 📧 إعدادات تنبيهات الإيميل (من إيميل لإيميل عند المخالفات)")
