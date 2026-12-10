@@ -3,6 +3,7 @@ import html
 import io
 import os
 import re
+import smtplib
 import time
 import pandas as pd
 from pypdf import PdfReader
@@ -114,7 +115,7 @@ def call_sheet_api(
         continue
       st.warning(
           f"استجابة Google Apps Script تأخرت لـ ({sheet_name}). اضغط (🔄 تحديث"
-          " البيانات)."
+          " من Sheets)."
       )
       st.stop()
     except RequestException as e:
@@ -122,7 +123,7 @@ def call_sheet_api(
       st.stop()
 
 
-@st.cache_data(ttl=240, show_spinner=False)
+@st.cache_data(ttl=600, show_spinner=False)
 def _cached_get_all(sheet_name: str) -> list:
   res = call_sheet_api("get_all", sheet_name, timeout=35, retries=1)
   return res.get("records", [])
@@ -151,6 +152,127 @@ def replace_sheet(sheet_name: str, rows: list):
     ])
   call_sheet_api("replace_all", sheet_name, rows=clean_rows, timeout=75, retries=1)
   _cached_get_all.clear()
+
+
+# ---------------- Email Alert Settings & Sender ----------------
+
+ALERT_SETTINGS_HEADERS = ["Key", "Value"]
+
+
+def load_alert_settings() -> dict:
+  defaults = {
+      "alerts_enabled": "Yes",
+      "sender_email": get_secret("smtp_sender_email", ""),
+      "sender_app_password": get_secret("smtp_app_password", ""),
+      "recipient_email": get_secret("alert_recipient_email", ""),
+      "smtp_host": get_secret("smtp_host", "smtp.gmail.com"),
+      "smtp_port": get_secret("smtp_port", "587"),
+  }
+  df = load_df("Alert_Settings")
+  if df is not None and not df.empty and "Key" in df.columns and "Value" in df.columns:
+    for _, r in df.iterrows():
+      k = str(r.get("Key", "")).strip()
+      v = str(r.get("Value", "")).strip()
+      if k in defaults:
+        if k == "sender_app_password" and not v:
+          continue
+        defaults[k] = v
+  return defaults
+
+
+def save_alert_settings(cfg: dict):
+  rows = [ALERT_SETTINGS_HEADERS]
+  for k, v in cfg.items():
+    rows.append([str(k), "" if v is None else str(v)])
+  replace_sheet("Alert_Settings", rows)
+
+
+def send_violation_email_alert(
+    violations_df: pd.DataFrame, cfg: dict, scope_label: str
+) -> tuple:
+  sender = str(cfg.get("sender_email", "")).strip()
+  app_pw = str(cfg.get("sender_app_password", "")).strip()
+  recipient = str(cfg.get("recipient_email", "")).strip()
+  host = str(cfg.get("smtp_host", "smtp.gmail.com")).strip() or "smtp.gmail.com"
+  try:
+    port = int(str(cfg.get("smtp_port", "587")).strip() or "587")
+  except ValueError:
+    port = 587
+
+  if not sender or not app_pw or not recipient:
+    return (
+        False,
+        "تأكد من إدخال إيميل المرسل (From)، وكلمة مرور التطبيق (App Password)، وإيميل المستقبل (To) في Settings.",
+    )
+
+  if violations_df is None or violations_df.empty:
+    return False, "لا توجد مخالفات لإرسال تنبيه بشأنها."
+
+  max_preview = 60
+  sample_df = violations_df.head(max_preview)
+  rows_txt = []
+  rows_html = []
+  for i, r in sample_df.iterrows():
+    line_txt = (
+        f"{i + 1}. [{r['Severity']}] {r['Status']} | الطالب: {r['Student_ID']} - "
+        f"{r['Student_Name']} | المرشد: {r['Advisor_Name']} | المقرر: "
+        f"{r['Course_Code']} | Proposed: {r['Proposed_Lab']} | Actual Sub/Grp: "
+        f"{r['Actual_SubGrp']} / {r['Actual_Grp']}"
+    )
+    rows_txt.append(line_txt)
+    rows_html.append(f"""
+      <tr>
+        <td>{i + 1}</td>
+        <td><b>{html.escape(str(r['Severity']))}</b></td>
+        <td>{html.escape(str(r['Status']))}</td>
+        <td>{html.escape(str(r['Student_ID']))}</td>
+        <td>{html.escape(str(r['Student_Name']))}</td>
+        <td>{html.escape(str(r['Advisor_Name']))}</td>
+        <td>{html.escape(str(r['Course_Code']))}</td>
+        <td>{html.escape(str(r['Proposed_Lab']))}</td>
+        <td>{html.escape(str(r['Actual_SubGrp']))} / {html.escape(str(r['Actual_Grp']))}</td>
+      </tr>
+    """)
+
+  subject = f"[NVU Audit Alert] رصد {len(violations_df)} مخالفة/اختلاف في التسجيل ({scope_label})"
+  plain_body = (
+      f"تنبيه آلي من نظام التدقيق والمطابقة (Proposed Plan vs Actual Registration)\n"
+      f"النطاق: {scope_label}\n"
+      f"الوقت: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
+      f"إجمالي المخالفات والاختلافات: {len(violations_df)}\n\n"
+      + "\n".join(rows_txt)
+  )
+
+  html_body = f"""<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head><meta charset="UTF-8"></head>
+<body style="font-family: Tahoma, Arial, sans-serif; color:#0f172a;">
+  <h3>🚨 تنبيه رصد مخالفات واختلافات في التسجيل الفعلي</h3>
+  <p><b>النطاق:</b> {html.escape(scope_label)} | <b>إجمالي المخالفات:</b> {len(violations_df)} | <b>الوقت:</b> {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}</p>
+  <table border="1" cellpadding="6" cellspacing="0" style="border-collapse:collapse; width:100%; font-size:12px;">
+    <thead>
+      <tr style="background:#f1f5f9;">
+        <th>#</th><th>الدرجة</th><th>المخالفة / الحالة</th><th>كود الطالب</th>
+        <th>اسم الطالب</th><th>المرشد</th><th>المقرر</th><th>Proposed Lab</th><th>Actual Sub/Grp</th>
+      </tr>
+    </thead>
+    <tbody>{''.join(rows_html)}</tbody>
+  </table>
+</body>
+</html>"""
+
+  msg = f"Subject: {subject}\r\nFrom: {sender}\r\nTo: {recipient}\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\n\r\n{html_body}"
+
+  try:
+    with smtplib.SMTP(host, port, timeout=25) as server:
+      server.ehlo()
+      server.starttls()
+      server.ehlo()
+      server.login(sender, app_pw)
+      server.sendmail(sender, [recipient], msg.encode("utf-8"))
+    return True, f"تم إرسال التنبيه بنجاح من ({sender}) إلى ({recipient})."
+  except Exception as e:
+    return False, f"تعذر إرسال الإيميل: {e}"
 
 
 # ---------------- Default Bylaw Seed (Semesters 1 to 6) ----------------
@@ -565,21 +687,21 @@ def build_default_curriculum_df() -> pd.DataFrame:
   return pd.DataFrame(rows)
 
 
-def load_curriculum_df() -> pd.DataFrame:
-  df = load_df("Curriculum_Labs")
-  if df.empty:
-    return build_default_curriculum_df()
+def normalize_curriculum_df(df: pd.DataFrame) -> pd.DataFrame:
+  if df is None or df.empty:
+    return pd.DataFrame(columns=CURRICULUM_HEADERS)
+  out = df.copy()
   for col in CURRICULUM_HEADERS:
-    if col not in df.columns:
-      df[col] = ""
-  df["Semester"] = df["Semester"].fillna("").astype(str).str.strip()
-  df["Course_Code"] = df["Course_Code"].apply(format_code_spaced)
-  df["Course_Name"] = df["Course_Name"].fillna("").astype(str).str.strip()
-  df["Credit_Hours"] = (
-      pd.to_numeric(df["Credit_Hours"], errors="coerce").fillna(2).astype(int)
+    if col not in out.columns:
+      out[col] = ""
+  out["Semester"] = out["Semester"].fillna("").astype(str).str.strip()
+  out["Course_Code"] = out["Course_Code"].apply(format_code_spaced)
+  out["Course_Name"] = out["Course_Name"].fillna("").astype(str).str.strip()
+  out["Credit_Hours"] = (
+      pd.to_numeric(out["Credit_Hours"], errors="coerce").fillna(2).astype(int)
   )
-  df["Has_Lab"] = (
-      df["Has_Lab"]
+  out["Has_Lab"] = (
+      out["Has_Lab"]
       .fillna("No")
       .astype(str)
       .str.strip()
@@ -587,20 +709,65 @@ def load_curriculum_df() -> pd.DataFrame:
           lambda x: "Yes" if x.lower() in ("yes", "true", "1", "نعم") else "No"
       )
   )
-  df["Open_Labs"] = df["Open_Labs"].fillna("").astype(str).str.strip()
-  df["Closed_Labs"] = df["Closed_Labs"].fillna("").astype(str).str.strip()
-  return df[df["Course_Code"] != ""].reset_index(drop=True)
+  out["Open_Labs"] = out["Open_Labs"].fillna("").astype(str).str.strip()
+  out["Closed_Labs"] = out["Closed_Labs"].fillna("").astype(str).str.strip()
+  out = out[out["Course_Code"] != ""][CURRICULUM_HEADERS].reset_index(drop=True)
+  return out
+
+
+def load_curriculum_df(force_reload: bool = False) -> pd.DataFrame:
+  if not force_reload and "curr_df_state" in st.session_state:
+    return st.session_state.curr_df_state.copy()
+
+  df = load_df("Curriculum_Labs")
+  if df.empty:
+    df = build_default_curriculum_df()
+  else:
+    df = normalize_curriculum_df(df)
+
+  st.session_state.curr_df_state = df.copy()
+  return df.copy()
 
 
 def save_curriculum_df(df: pd.DataFrame):
-  clean_df = df.copy()
-  for col in CURRICULUM_HEADERS:
-    if col not in clean_df.columns:
-      clean_df[col] = ""
-  clean_df = clean_df[CURRICULUM_HEADERS].fillna("")
-  clean_df = clean_df[clean_df["Course_Code"].astype(str).str.strip() != ""]
+  clean_df = normalize_curriculum_df(df)
   rows = [CURRICULUM_HEADERS] + clean_df.values.tolist()
   replace_sheet("Curriculum_Labs", rows)
+  st.session_state.curr_df_state = clean_df.copy()
+
+
+def curriculum_to_excel_bytes(df: pd.DataFrame) -> bytes:
+  clean_df = normalize_curriculum_df(df)
+  buf = io.BytesIO()
+  with pd.ExcelWriter(buf, engine="openpyxl") as writer:
+    clean_df.to_excel(writer, index=False, sheet_name="Curriculum_Labs")
+  return buf.getvalue()
+
+
+def parse_uploaded_curriculum_file(
+    file_bytes: bytes, file_name: str
+) -> pd.DataFrame:
+  name_l = file_name.lower()
+  if name_l.endswith(".csv"):
+    raw = pd.read_csv(io.BytesIO(file_bytes))
+  else:
+    raw = pd.read_excel(io.BytesIO(file_bytes))
+  if raw is None or raw.empty:
+    return pd.DataFrame(columns=CURRICULUM_HEADERS)
+
+  col_map = {}
+  for h in CURRICULUM_HEADERS:
+    picked = _pick_col(raw, [h, h.replace("_", " ")])
+    if picked:
+      col_map[h] = picked
+
+  mapped = pd.DataFrame()
+  for h in CURRICULUM_HEADERS:
+    if h in col_map:
+      mapped[h] = raw[col_map[h]]
+    else:
+      mapped[h] = ""
+  return normalize_curriculum_df(mapped)
 
 
 def split_labs_csv(raw_str: str) -> list:
@@ -617,9 +784,10 @@ def split_labs_csv(raw_str: str) -> list:
   return out
 
 
-# ---------------- Advisors & Registrations Parsers ----------------
+# ---------------- Cached Parsers for XLS / XLSX / PDF ----------------
 
 
+@st.cache_data(show_spinner=False)
 def parse_advisors_excel(file_bytes: bytes) -> pd.DataFrame:
   xls = pd.ExcelFile(io.BytesIO(file_bytes))
   raw = pd.read_excel(
@@ -666,10 +834,11 @@ def parse_advisors_excel(file_bytes: bytes) -> pd.DataFrame:
   )
 
 
+@st.cache_data(show_spinner=False)
 def parse_courses_registrations_excel(
-    file_bytes: bytes, file_name: str, advisor_map: dict = None
+    file_bytes: bytes, file_name: str, advisor_items: tuple = ()
 ) -> pd.DataFrame:
-  advisor_map = advisor_map or {}
+  advisor_map = dict(advisor_items)
   xls = pd.ExcelFile(io.BytesIO(file_bytes))
   rows = []
 
@@ -713,10 +882,10 @@ def parse_courses_registrations_excel(
       if not sid or not sid.isdigit():
         continue
 
-      adv_info = advisor_map.get(sid, {})
-      adv_name = adv_info.get("Advisor_Name", "")
-      if not sname and adv_info.get("Student_Name"):
-        sname = adv_info.get("Student_Name", "")
+      adv_info = advisor_map.get(sid, ("", ""))
+      adv_name = adv_info[0]
+      if not sname and adv_info[1]:
+        sname = adv_info[1]
 
       rows.append({
           "Source_File": file_name,
@@ -761,10 +930,11 @@ def parse_courses_registrations_excel(
   return pd.DataFrame(grouped_rows)
 
 
+@st.cache_data(show_spinner=False)
 def parse_nvu_registered_pdf(
-    file_bytes: bytes, file_name: str, advisor_map: dict = None
+    file_bytes: bytes, file_name: str, advisor_items: tuple = ()
 ) -> pd.DataFrame:
-  advisor_map = advisor_map or {}
+  advisor_map = dict(advisor_items)
   reader = PdfReader(io.BytesIO(file_bytes))
   records = []
 
@@ -789,7 +959,7 @@ def parse_nvu_registered_pdf(
           student_name = " ".join(cleaned_line.split())
           break
 
-    advisor_name = advisor_map.get(student_id, {}).get("Advisor_Name", "")
+    advisor_name = advisor_map.get(student_id, ("", ""))[0]
     course_pattern = re.compile(r"\b([A-Z]{2,5}\s*\d{3}[A-Z]?)\b")
     matches = list(course_pattern.finditer(txt))
     for i, m in enumerate(matches):
@@ -1064,23 +1234,25 @@ h1, h2, h3 = st.columns([3.5, 1.2, 1])
 with h1:
   st.title("بوابة الإدارة والكنترول — التدقيق واللائحة واللابات")
 with h2:
-  if st.button("🔄 تحديث البيانات"):
+  if st.button("🔄 تحديث من Sheets"):
     _cached_get_all.clear()
+    st.session_state.pop("curr_df_state", None)
     st.rerun()
 with h3:
   if st.button("تسجيل خروج"):
     st.session_state.admin_authed = False
     st.rerun()
 
-curriculum_df = load_curriculum_df()
+curriculum_df = load_curriculum_df(force_reload=False)
 advisors_df = load_df("Advisors_Data")
 proposed_df = load_df("Proposed_Plans")
 if not proposed_df.empty and "Plan_Status" not in proposed_df.columns:
   proposed_df["Plan_Status"] = "Locked"
+alert_cfg = load_alert_settings()
 
 t_audit, t_settings, t_plans = st.tabs([
     "🔍 Audit: مقارنة التسجيل (XLS / PDF) مع Proposed Plan",
-    "⚙️ Settings — اللائحة والـ Labs (Open / Closed)",
+    "⚙️ Settings — الـ Semesters واللائحة والـ Labs والإيميل",
     "🔓 إدارة الخطط المعتمدة وفك القفل",
 ])
 
@@ -1121,16 +1293,21 @@ with t_audit:
             "Student_Name": str(ar.get("Student_Name", "")).strip(),
         }
 
+  adv_items_tuple = tuple(
+      (k, (v.get("Advisor_Name", ""), v.get("Student_Name", "")))
+      for k, v in advisor_map.items()
+  )
+
   if uploaded_reg_files:
     all_parsed = []
     for up_f in uploaded_reg_files:
       if up_f.name.lower().endswith(".pdf"):
         df_p = parse_nvu_registered_pdf(
-            up_f.getvalue(), up_f.name, advisor_map=advisor_map
+            up_f.getvalue(), up_f.name, advisor_items=adv_items_tuple
         )
       else:
         df_p = parse_courses_registrations_excel(
-            up_f.getvalue(), up_f.name, advisor_map=advisor_map
+            up_f.getvalue(), up_f.name, advisor_items=adv_items_tuple
         )
       if not df_p.empty:
         all_parsed.append(df_p)
@@ -1159,6 +1336,8 @@ with t_audit:
           advisor_map=advisor_map,
       )
       if not audit_res_df.empty:
+        violations_df = audit_res_df[audit_res_df["Severity"] != "OK"].copy()
+
         m1, m2, m3, m4 = st.columns(4)
         m1.metric("إجمالي السجلات", len(audit_res_df))
         m2.metric("✅ مطابق", int((audit_res_df["Severity"] == "OK").sum()))
@@ -1171,12 +1350,46 @@ with t_audit:
             int(audit_res_df["Severity"].isin(["High", "Critical"]).sum()),
         )
 
+        # Email Alert Bar
+        al_col1, al_col2 = st.columns([2.2, 1.2])
+        with al_col1:
+          auto_email_chk = st.checkbox(
+              "إرسال تنبيه إيميل تلقائياً عند وجود مخالفات/اختلافات",
+              value=(
+                  str(alert_cfg.get("alerts_enabled", "Yes")).lower()
+                  in ("yes", "true", "1")
+              ),
+          )
+          st.caption(
+              f"إيميل الإرسال: `{alert_cfg.get('sender_email') or 'غير محدد'}` ← المستقبل: `{alert_cfg.get('recipient_email') or 'غير محدد'}`"
+          )
+        with al_col2:
+          if st.button("📧 إرسال Alerts للمخالفات الآن", type="primary"):
+            ok_s, msg_s = send_violation_email_alert(
+                violations_df, alert_cfg, scope_label=f"المرشد: {sel_adv_audit}"
+            )
+            if ok_s:
+              st.success(msg_s)
+            else:
+              st.error(msg_s)
+
+        sig_key = f"{sel_adv_audit}|{len(violations_df)}|{','.join(violations_df['Student_ID'].astype(str) + ':' + violations_df['Course_Code'].astype(str))}"
+        if (
+            auto_email_chk
+            and not violations_df.empty
+            and st.session_state.get("last_sent_alert_sig") != sig_key
+        ):
+          ok_a, msg_a = send_violation_email_alert(
+              violations_df, alert_cfg, scope_label=f"المرشد: {sel_adv_audit}"
+          )
+          st.session_state.last_sent_alert_sig = sig_key
+          if ok_a:
+            st.info(f"🔔 {msg_a}")
+          else:
+            st.warning(f"⚠️ {msg_a}")
+
         only_diff = st.checkbox("عرض الاختلافات فقط", value=False)
-        shown = (
-            audit_res_df[audit_res_df["Severity"] != "OK"]
-            if only_diff
-            else audit_res_df
-        )
+        shown = violations_df if only_diff else audit_res_df
         st.dataframe(shown, use_container_width=True, hide_index=True)
 
         dl1, dl2 = st.columns(2)
@@ -1209,25 +1422,159 @@ with t_audit:
           )
 
 with t_settings:
-  if st.button("📥 تحميل / استعادة اللائحة (Semester 1 → 6)"):
-    save_curriculum_df(build_default_curriculum_df())
-    st.success("تم تحميل اللائحة الافتراضية.")
-    st.rerun()
+  st.markdown("### 📧 إعدادات تنبيهات الإيميل (من إيميل لإيميل عند المخالفات)")
+  with st.form("email_alert_settings_form"):
+    ec1, ec2, ec3 = st.columns(3)
+    f_alerts_en = ec1.selectbox(
+        "تفعيل التنبيهات عند المخالفات:",
+        options=["Yes", "No"],
+        index=(
+            0
+            if str(alert_cfg.get("alerts_enabled", "Yes")).lower()
+            in ("yes", "true", "1")
+            else 1
+        ),
+    )
+    f_sender = ec2.text_input(
+        "من إيميل (From Email):",
+        value=alert_cfg.get("sender_email", ""),
+        placeholder="sender@gmail.com",
+    )
+    f_recipient = ec3.text_input(
+        "إلى إيميل (To Email):",
+        value=alert_cfg.get("recipient_email", ""),
+        placeholder="admin-alerts@gmail.com",
+    )
+
+    ec4, ec5, ec6 = st.columns(3)
+    f_app_pw = ec4.text_input(
+        "كلمة مرور التطبيق (App Password):",
+        value=alert_cfg.get("sender_app_password", ""),
+        type="password",
+        placeholder="16-char App Password",
+    )
+    f_host = ec5.text_input(
+        "SMTP Host:", value=alert_cfg.get("smtp_host", "smtp.gmail.com")
+    )
+    f_port = ec6.text_input(
+        "SMTP Port:", value=alert_cfg.get("smtp_port", "587")
+    )
+
+    if st.form_submit_button("💾 حفظ إعدادات الإيميل", type="primary"):
+      save_alert_settings({
+          "alerts_enabled": f_alerts_en,
+          "sender_email": f_sender.strip(),
+          "recipient_email": f_recipient.strip(),
+          "sender_app_password": f_app_pw.strip(),
+          "smtp_host": f_host.strip() or "smtp.gmail.com",
+          "smtp_port": f_port.strip() or "587",
+      })
+      st.session_state.pop("last_sent_alert_sig", None)
+      st.success("✅ تم حفظ إعدادات إيميل التنبيهات في Google Sheets.")
+      st.rerun()
+
+  st.divider()
+  existing_sems = sorted(
+      {
+          str(x).strip()
+          for x in curriculum_df["Semester"].dropna()
+          if str(x).strip()
+      },
+      key=lambda s: (
+          int(re.search(r"\d+", s).group()) if re.search(r"\d+", s) else 99
+      ),
+  )
+
+  st.markdown("### 📤 تصدير / استيراد اللائحة والـ Semesters عبر Excel")
+  ex_col1, ex_col2 = st.columns([1.3, 2.7])
+  with ex_col1:
+    st.download_button(
+        "📥 تصدير اللائحة الحالية (Excel)",
+        data=curriculum_to_excel_bytes(curriculum_df),
+        file_name="Curriculum_Semesters_Labs.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
+    if st.button("🔄 استعادة اللائحة الافتراضية (Semester 1 → 6)"):
+      save_curriculum_df(build_default_curriculum_df())
+      st.success("تم تحميل اللائحة الافتراضية وحفظها.")
+      st.rerun()
+
+  with ex_col2:
+    up_curr_file = st.file_uploader(
+        "ارفع ملف اللائحة بعد التعديل أو إضافة Semesters جديدة (.xlsx / .xls / .csv):",
+        type=["xlsx", "xls", "csv"],
+        key="up_curr_file_key",
+    )
+    if up_curr_file is not None:
+      parsed_curr = parse_uploaded_curriculum_file(
+          up_curr_file.getvalue(), up_curr_file.name
+      )
+      if parsed_curr.empty:
+        st.error("الملف المرفوع فارغ أو لا يحتوي على مقررات صالحة.")
+      else:
+        st.dataframe(
+            parsed_curr.head(10), use_container_width=True, hide_index=True
+        )
+        imp_mode = st.radio(
+            "طريقة تطبيق الملف المرفوع:",
+            [
+                "دمج وتحديث (إضافة الجديد وتحديث الموجود بنفس الكود)",
+                "استبدال كامل (Replace All)",
+            ],
+            horizontal=True,
+        )
+        if st.button("💾 تطبيق وحفظ اللائحة المرفوعة", type="primary"):
+          if imp_mode.startswith("استبدال"):
+            save_curriculum_df(parsed_curr)
+          else:
+            base_map = {
+                (
+                    normalize_name(r["Semester"]),
+                    normalize_code(r["Course_Code"]),
+                ): r.to_dict()
+                for _, r in curriculum_df.iterrows()
+            }
+            for _, nr in parsed_curr.iterrows():
+              k = (
+                  normalize_name(nr["Semester"]),
+                  normalize_code(nr["Course_Code"]),
+              )
+              base_map[k] = nr.to_dict()
+            save_curriculum_df(pd.DataFrame(list(base_map.values())))
+          st.success("✅ تم حفظ اللائحة والـ Semesters المرفوعة بنجاح.")
+          st.rerun()
+
+  st.divider()
+  st.markdown("### ➕ إضافة مقرر فردي إلى Semester حالي أو جديد")
+  sem_choices = existing_sems + [
+      "Semester 7",
+      "Semester 8",
+      "Summer",
+      "➕ اسم Semester مخصص...",
+  ]
+  picked_sem_opt = st.selectbox("اختر أو أضف Semester:", options=sem_choices)
+  if picked_sem_opt == "➕ اسم Semester مخصص...":
+    f_sem = st.text_input(
+        "اكتب اسم الـ Semester الجديد:",
+        placeholder="مثال: Semester 7 أو Summer 2026",
+    )
+  else:
+    f_sem = picked_sem_opt
 
   with st.form("adm_add_course", clear_on_submit=True):
     c1, c2, c3, c4 = st.columns([1.2, 1.2, 2.4, 1.0])
-    f_sem = c1.text_input("Semester", value="Semester 5")
     f_code = c2.text_input("Course Code", placeholder="DFP 311")
     f_name = c3.text_input("Course Name", placeholder="Fixed Prosthodontics I")
     f_hrs = c4.number_input("Credits", min_value=1, max_value=6, value=2)
+    c1.markdown(f"**Semester:** `{f_sem}`")
 
     c5, c6, c7 = st.columns([1.2, 2.2, 2.2])
     f_has_lab = c5.selectbox("Has Lab?", ["Yes", "No"])
     f_open = c6.text_input("Open Labs", placeholder="A3, A4, A5")
     f_closed = c7.text_input("Closed Labs", placeholder="A1, A2")
 
-    if st.form_submit_button("إضافة مقرر", type="primary"):
-      if f_code.strip() and f_name.strip():
+    if st.form_submit_button("إضافة مقرر وحفظ", type="primary"):
+      if f_sem.strip() and f_code.strip() and f_name.strip():
         new_r = pd.DataFrame([{
             "Semester": f_sem.strip(),
             "Course_Code": format_code_spaced(f_code),
@@ -1238,42 +1585,48 @@ with t_settings:
             "Closed_Labs": ", ".join(split_labs_csv(f_closed)),
         }])
         save_curriculum_df(pd.concat([curriculum_df, new_r], ignore_index=True))
-        st.success("تمت الإضافة.")
+        st.success(f"تمت إضافة المقرر في {f_sem.strip()}.")
         st.rerun()
+      else:
+        st.error("تأكد من إدخال Semester وكود واسم المقرر.")
 
   st.divider()
+  st.markdown("### 🎛️ فتح / قفل سريع للابات أي مقرر")
   q_opts = [
       f"{r['Semester']} | {r['Course_Code']} — {r['Course_Name']}"
       for _, r in curriculum_df.iterrows()
   ]
-  q_pick = st.selectbox("اختر مقرر للتحكم في اللابات:", options=q_opts)
-  q_idx = q_opts.index(q_pick)
-  q_row = curriculum_df.iloc[q_idx]
-  cur_open = split_labs_csv(q_row["Open_Labs"])
-  cur_closed = split_labs_csv(q_row["Closed_Labs"])
-  all_labs = cur_open + [
-      x for x in cur_closed if x.upper() not in {o.upper() for o in cur_open}
-  ]
+  if q_opts:
+    q_pick = st.selectbox("اختر مقرر للتحكم في لاباته:", options=q_opts)
+    q_idx = q_opts.index(q_pick)
+    q_row = curriculum_df.iloc[q_idx]
+    cur_open = split_labs_csv(q_row["Open_Labs"])
+    cur_closed = split_labs_csv(q_row["Closed_Labs"])
+    all_labs = cur_open + [
+        x for x in cur_closed if x.upper() not in {o.upper() for o in cur_open}
+    ]
 
-  if all_labs:
-    t_open, t_closed = [], []
-    cols_l = st.columns(min(6, max(1, len(all_labs))))
-    for i_l, lab_nm in enumerate(all_labs):
-      is_op = lab_nm.upper() in {x.upper() for x in cur_open}
-      with cols_l[i_l % len(cols_l)]:
-        chk = st.checkbox(lab_nm, value=is_op, key=f"adm_lab_{q_idx}_{lab_nm}")
-        (t_open if chk else t_closed).append(lab_nm)
-    if st.button("💾 حفظ حالة اللابات", type="primary"):
-      curriculum_df.at[q_idx, "Open_Labs"] = ", ".join(t_open)
-      curriculum_df.at[q_idx, "Closed_Labs"] = ", ".join(t_closed)
-      save_curriculum_df(curriculum_df)
-      st.success("تم التحديث.")
-      st.rerun()
+    if all_labs:
+      t_open, t_closed = [], []
+      cols_l = st.columns(min(6, max(1, len(all_labs))))
+      for i_l, lab_nm in enumerate(all_labs):
+        is_op = lab_nm.upper() in {x.upper() for x in cur_open}
+        with cols_l[i_l % len(cols_l)]:
+          chk = st.checkbox(lab_nm, value=is_op, key=f"adm_lab_{q_idx}_{lab_nm}")
+          (t_open if chk else t_closed).append(lab_nm)
+      if st.button("💾 حفظ حالة اللابات", type="primary"):
+        curriculum_df.at[q_idx, "Open_Labs"] = ", ".join(t_open)
+        curriculum_df.at[q_idx, "Closed_Labs"] = ", ".join(t_closed)
+        save_curriculum_df(curriculum_df)
+        st.success("تم التحديث.")
+        st.rerun()
 
+  st.divider()
+  st.markdown("### 📑 جدول اللائحة والـ Semesters الكامل")
   edited_curr = st.data_editor(
       curriculum_df, num_rows="dynamic", use_container_width=True
   )
-  if st.button("💾 حفظ جدول اللائحة"):
+  if st.button("💾 حفظ جدول اللائحة بالكامل"):
     save_curriculum_df(edited_curr)
     st.success("تم الحفظ.")
     st.rerun()
