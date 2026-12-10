@@ -1,4 +1,5 @@
 from datetime import datetime
+import hashlib
 import html
 import io
 import os
@@ -81,6 +82,10 @@ def _pick_col(
   return ""
 
 
+def _bytes_sig(data: bytes) -> str:
+  return hashlib.md5(data).hexdigest()
+
+
 # ---------------- Google Sheets API ----------------
 
 
@@ -123,7 +128,7 @@ def call_sheet_api(
       st.stop()
 
 
-@st.cache_data(ttl=600, show_spinner=False)
+@st.cache_data(ttl=900, show_spinner=False)
 def _cached_get_all(sheet_name: str) -> list:
   res = call_sheet_api("get_all", sheet_name, timeout=35, retries=1)
   return res.get("records", [])
@@ -334,9 +339,8 @@ GRADE_RANK_MAP = {
 }
 
 
-def parse_uploaded_history_file(
-    file_bytes: bytes, file_name: str
-) -> pd.DataFrame:
+@st.cache_data(show_spinner=False)
+def _parse_history_cached(file_sig: str, file_bytes: bytes, file_name: str) -> pd.DataFrame:
   name_l = file_name.lower()
   if name_l.endswith(".csv"):
     raw = pd.read_csv(io.BytesIO(file_bytes))
@@ -439,6 +443,12 @@ def parse_uploaded_history_file(
   return out_df
 
 
+def parse_uploaded_history_file(
+    file_bytes: bytes, file_name: str
+) -> pd.DataFrame:
+  return _parse_history_cached(_bytes_sig(file_bytes), file_bytes, file_name)
+
+
 def load_history_df(force_reload: bool = False) -> pd.DataFrame:
   if not force_reload and "history_df_state" in st.session_state:
     return st.session_state.history_df_state.copy()
@@ -480,7 +490,6 @@ def save_history_df(df: pd.DataFrame):
 
 
 def build_passed_courses_lookup(history_df: pd.DataFrame) -> dict:
-  """يرجع قاموس: {Student_ID: {normalized_course_code: row_dict}} للمقررات المجتازة فقط."""
   lookup = {}
   if history_df is None or history_df.empty:
     return lookup
@@ -500,7 +509,10 @@ def build_passed_courses_lookup(history_df: pd.DataFrame) -> dict:
 ALERT_SETTINGS_HEADERS = ["Key", "Value"]
 
 
-def load_alert_settings() -> dict:
+def load_alert_settings(force_reload: bool = False) -> dict:
+  if not force_reload and "alert_cfg_state" in st.session_state:
+    return dict(st.session_state.alert_cfg_state)
+
   defaults = {
       "alerts_enabled": "Yes",
       "sender_email": get_secret("smtp_sender_email", ""),
@@ -523,7 +535,8 @@ def load_alert_settings() -> dict:
         if k == "sender_app_password" and not v:
           continue
         defaults[k] = v
-  return defaults
+  st.session_state.alert_cfg_state = dict(defaults)
+  return dict(defaults)
 
 
 def save_alert_settings(cfg: dict):
@@ -531,6 +544,7 @@ def save_alert_settings(cfg: dict):
   for k, v in cfg.items():
     rows.append([str(k), "" if v is None else str(v)])
   replace_sheet("Alert_Settings", rows)
+  st.session_state.alert_cfg_state = dict(cfg)
 
 
 def send_violation_email_alert(
@@ -1118,7 +1132,7 @@ def split_labs_csv(raw_str: str) -> list:
 
 
 @st.cache_data(show_spinner=False)
-def parse_advisors_excel(file_bytes: bytes) -> pd.DataFrame:
+def _parse_advisors_cached(file_sig: str, file_bytes: bytes) -> pd.DataFrame:
   xls = pd.ExcelFile(io.BytesIO(file_bytes))
   raw = pd.read_excel(
       io.BytesIO(file_bytes), sheet_name=xls.sheet_names[0], header=None
@@ -1164,9 +1178,13 @@ def parse_advisors_excel(file_bytes: bytes) -> pd.DataFrame:
   )
 
 
+def parse_advisors_excel(file_bytes: bytes) -> pd.DataFrame:
+  return _parse_advisors_cached(_bytes_sig(file_bytes), file_bytes)
+
+
 @st.cache_data(show_spinner=False)
-def parse_courses_registrations_excel(
-    file_bytes: bytes, file_name: str, advisor_items: tuple = ()
+def _parse_reg_excel_cached(
+    file_sig: str, file_bytes: bytes, file_name: str, advisor_items: tuple = ()
 ) -> pd.DataFrame:
   advisor_map = dict(advisor_items)
   xls = pd.ExcelFile(io.BytesIO(file_bytes))
@@ -1260,9 +1278,17 @@ def parse_courses_registrations_excel(
   return pd.DataFrame(grouped_rows)
 
 
-@st.cache_data(show_spinner=False)
-def parse_nvu_registered_pdf(
+def parse_courses_registrations_excel(
     file_bytes: bytes, file_name: str, advisor_items: tuple = ()
+) -> pd.DataFrame:
+  return _parse_reg_excel_cached(
+      _bytes_sig(file_bytes), file_bytes, file_name, advisor_items
+  )
+
+
+@st.cache_data(show_spinner=False)
+def _parse_pdf_cached(
+    file_sig: str, file_bytes: bytes, file_name: str, advisor_items: tuple = ()
 ) -> pd.DataFrame:
   advisor_map = dict(advisor_items)
   reader = PdfReader(io.BytesIO(file_bytes))
@@ -1331,6 +1357,14 @@ def parse_nvu_registered_pdf(
         subset=["Student_ID", "Course_Code"]
     ).reset_index(drop=True)
   return df_out
+
+
+def parse_nvu_registered_pdf(
+    file_bytes: bytes, file_name: str, advisor_items: tuple = ()
+) -> pd.DataFrame:
+  return _parse_pdf_cached(
+      _bytes_sig(file_bytes), file_bytes, file_name, advisor_items
+  )
 
 
 # ---------------- Audit Engine ----------------
@@ -1555,8 +1589,14 @@ if "admin_authed" not in st.session_state:
 if not st.session_state.admin_authed:
   st.title("بوابة الإدارة والكنترول (Streamlit Admin)")
   st.caption("جامعة وادي النيل — كلية طب الفم والأسنان")
-  pw = st.text_input("كلمة مرور الإدارة:", type="password")
-  if st.button("دخول الإدارة", type="primary"):
+  with st.form("admin_login_form", clear_on_submit=False):
+    pw = st.text_input(
+        "كلمة مرور الإدارة:",
+        type="password",
+        key="admin_login_pw_input",
+    )
+    submitted = st.form_submit_button("دخول الإدارة", type="primary")
+  if submitted:
     if pw == get_secret("admin_password"):
       st.session_state.admin_authed = True
       st.rerun()
@@ -1571,29 +1611,26 @@ h1, h2, h3 = st.columns([3.5, 1.2, 1])
 with h1:
   st.title("بوابة الإدارة والكنترول — التدقيق واللائحة واللابات")
 with h2:
-  if st.button("🔄 تحديث من Sheets"):
+  if st.button("🔄 تحديث من Sheets", key="top_refresh_btn"):
     _cached_get_all.clear()
-    st.session_state.pop("curr_df_state", None)
-    st.session_state.pop("history_df_state", None)
-    st.session_state.pop("pinned_meta_state", None)
-    st.session_state.pop("advisors_df_state", None)
-    st.session_state.pop("actual_reg_df_state", None)
+    for k in [
+        "curr_df_state",
+        "history_df_state",
+        "pinned_meta_state",
+        "advisors_df_state",
+        "actual_reg_df_state",
+        "proposed_df_state",
+        "alert_cfg_state",
+    ]:
+      st.session_state.pop(k, None)
     st.rerun()
 with h3:
-  if st.button("تسجيل خروج"):
+  if st.button("تسجيل خروج", key="top_logout_btn"):
     st.session_state.admin_authed = False
     st.rerun()
 
 curriculum_df = load_curriculum_df(force_reload=False)
-history_df = load_history_df(force_reload=False)
-passed_courses_lookup = build_passed_courses_lookup(history_df)
 pinned_meta = load_pinned_meta(force_reload=False)
-advisors_df = load_advisors_cached(force_reload=False)
-pinned_actual_df = load_actual_reg_cached(force_reload=False)
-proposed_df = load_df("Proposed_Plans")
-if not proposed_df.empty and "Plan_Status" not in proposed_df.columns:
-  proposed_df["Plan_Status"] = "Locked"
-alert_cfg = load_alert_settings()
 
 t_audit, t_history, t_settings, t_plans = st.tabs([
     "🔍 Audit: مقارنة التسجيل (XLS / PDF) مع Proposed Plan",
@@ -1603,6 +1640,19 @@ t_audit, t_history, t_settings, t_plans = st.tabs([
 ])
 
 with t_audit:
+  advisors_df = load_advisors_cached(force_reload=False)
+  pinned_actual_df = load_actual_reg_cached(force_reload=False)
+  history_df = load_history_df(force_reload=False)
+  passed_courses_lookup = build_passed_courses_lookup(history_df)
+  alert_cfg = load_alert_settings(force_reload=False)
+
+  if "proposed_df_state" not in st.session_state:
+    p_df = load_df("Proposed_Plans")
+    if not p_df.empty and "Plan_Status" not in p_df.columns:
+      p_df["Plan_Status"] = "Locked"
+    st.session_state.proposed_df_state = p_df
+  proposed_df = st.session_state.proposed_df_state
+
   adv_pin = pinned_meta.get("advisors_file")
   reg_pin = pinned_meta.get("actual_registrations")
 
@@ -1626,6 +1676,7 @@ with t_audit:
       if uploaded_adv_xl is not None:
         df_adv_up = parse_advisors_excel(uploaded_adv_xl.getvalue())
         if not df_adv_up.empty:
+          st.caption(f"تمت قراءة {len(df_adv_up)} طالب من الملف.")
           if st.button(
               "📌 تثبيت وحفظ ملف المرشدين بين الجلسات",
               key="pin_adv_btn",
@@ -1708,6 +1759,7 @@ with t_audit:
               all_parsed, ignore_index=True
           ).drop_duplicates(subset=["Student_ID", "Course_Code"])
           joined_names = ", ".join([f.name for f in uploaded_reg_files])
+          st.caption(f"تم استخراج {len(actual_all_df)} سجل تسجيل فعلي.")
           if st.button(
               "📌 تثبيت وحفظ ملفات التسجيل الفعلي بين الجلسات",
               key="pin_reg_btn",
@@ -1740,7 +1792,11 @@ with t_audit:
         },
         key=lambda s: s.lower(),
     )
-    sel_adv_audit = st.selectbox("فلترة حسب المرشد:", options=adv_options)
+    sel_adv_audit = st.selectbox(
+        "فلترة حسب المرشد:",
+        options=adv_options,
+        key="audit_adv_filter_sel",
+    )
     audit_res_df = run_plan_vs_actual_audit(
         proposed_df=proposed_df,
         actual_df=actual_all_df,
@@ -1772,12 +1828,17 @@ with t_audit:
                 str(alert_cfg.get("alerts_enabled", "Yes")).lower()
                 in ("yes", "true", "1")
             ),
+            key="audit_auto_email_chk",
         )
         st.caption(
             f"إيميل الإرسال: `{alert_cfg.get('sender_email') or 'غير محدد'}` ← المستقبل: `{alert_cfg.get('recipient_email') or 'غير محدد'}`"
         )
       with al_col2:
-        if st.button("📧 إرسال Alerts للمخالفات الآن", type="primary"):
+        if st.button(
+            "📧 إرسال Alerts للمخالفات الآن",
+            key="audit_send_alerts_btn",
+            type="primary",
+        ):
           ok_s, msg_s = send_violation_email_alert(
               violations_df, alert_cfg, scope_label=f"المرشد: {sel_adv_audit}"
           )
@@ -1801,7 +1862,11 @@ with t_audit:
         else:
           st.warning(f"⚠️ {msg_a}")
 
-      only_diff = st.checkbox("عرض الاختلافات فقط", value=False)
+      only_diff = st.checkbox(
+          "عرض الاختلافات فقط",
+          value=False,
+          key="audit_only_diff_chk",
+      )
       shown = violations_df if only_diff else audit_res_df
       st.dataframe(shown, use_container_width=True, hide_index=True)
 
@@ -1822,19 +1887,26 @@ with t_audit:
             mime=(
                 "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
             ),
+            key="audit_dl_excel_btn",
         )
       with dl2:
-        pdf_rep = build_audit_pdf_bytes(
-            shown, title_label=f"المرشد: {sel_adv_audit}"
-        )
-        st.download_button(
-            "📄 تحميل التقرير (PDF)",
-            data=pdf_rep,
-            file_name="Plan_vs_Registration_Audit.pdf",
-            mime="application/pdf",
-        )
+        if st.button("📄 تجهيز تقرير PDF", key="audit_prep_pdf_btn"):
+          st.session_state["cached_audit_pdf_bytes"] = build_audit_pdf_bytes(
+              shown, title_label=f"المرشد: {sel_adv_audit}"
+          )
+        if "cached_audit_pdf_bytes" in st.session_state:
+          st.download_button(
+              "⬇️ تحميل ملف PDF الجاهز",
+              data=st.session_state["cached_audit_pdf_bytes"],
+              file_name="Plan_vs_Registration_Audit.pdf",
+              mime="application/pdf",
+              key="audit_dl_pdf_btn",
+          )
 
 with t_history:
+  history_df = load_history_df(force_reload=False)
+  passed_courses_lookup = build_passed_courses_lookup(history_df)
+
   st.markdown("### 📚 حالة المقررات السابقة للطلاب (المغلقة في التسجيل vs المفتوحة)")
   if history_df.empty:
     st.info(
@@ -1855,6 +1927,7 @@ with t_history:
     h_search = st.text_input(
         "ابحث بكود الطالب أو اسمه لمعاينة المواد المغلقة والمفتوحة له:",
         placeholder="مثال: 5241002 أو على مصطفى",
+        key="hist_student_search_input",
     ).strip()
 
     if h_search:
@@ -1881,7 +1954,10 @@ with t_history:
       st.dataframe(history_df.head(100), use_container_width=True, hide_index=True)
 
 with t_settings:
+  history_df = load_history_df(force_reload=False)
+  alert_cfg = load_alert_settings(force_reload=False)
   hist_pin = pinned_meta.get("student_history")
+
   st.markdown("### 📚 رفع وتثبيت السجل التاريخي للطلاب (`students_course_history.csv`)")
   if (hist_pin and not history_df.empty) or (
       not hist_pin and not history_df.empty
@@ -1932,6 +2008,7 @@ with t_settings:
         )
         if st.button(
             "📌 تثبيت وحفظ السجل التاريخي في Sheets",
+            key="pin_hist_save_btn",
             type="primary",
         ):
           save_history_df(parsed_hist)
@@ -1962,16 +2039,19 @@ with t_settings:
             in ("yes", "true", "1")
             else 1
         ),
+        key="cfg_alerts_en_sel",
     )
     f_sender = ec2.text_input(
         "من إيميل (From Email):",
         value=alert_cfg.get("sender_email", ""),
         placeholder="sender@gmail.com",
+        key="cfg_sender_input",
     )
     f_recipient = ec3.text_input(
         "إلى إيميل (To Email):",
         value=alert_cfg.get("recipient_email", ""),
         placeholder="admin-alerts@gmail.com",
+        key="cfg_recipient_input",
     )
 
     ec4, ec5, ec6 = st.columns(3)
@@ -1980,12 +2060,17 @@ with t_settings:
         value=alert_cfg.get("sender_app_password", ""),
         type="password",
         placeholder="16-char App Password",
+        key="cfg_app_pw_input",
     )
     f_host = ec5.text_input(
-        "SMTP Host:", value=alert_cfg.get("smtp_host", "smtp.gmail.com")
+        "SMTP Host:",
+        value=alert_cfg.get("smtp_host", "smtp.gmail.com"),
+        key="cfg_smtp_host_input",
     )
     f_port = ec6.text_input(
-        "SMTP Port:", value=alert_cfg.get("smtp_port", "587")
+        "SMTP Port:",
+        value=alert_cfg.get("smtp_port", "587"),
+        key="cfg_smtp_port_input",
     )
 
     if st.form_submit_button("💾 حفظ إعدادات الإيميل", type="primary"):
@@ -2021,8 +2106,12 @@ with t_settings:
         data=curriculum_to_excel_bytes(curriculum_df),
         file_name="Curriculum_Semesters_Labs.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        key="curr_export_excel_btn",
     )
-    if st.button("🔄 استعادة اللائحة الافتراضية (Semester 1 → 6)"):
+    if st.button(
+        "🔄 استعادة اللائحة الافتراضية (Semester 1 → 6)",
+        key="curr_reset_default_btn",
+    ):
       save_curriculum_df(build_default_curriculum_df())
       st.success("تم تحميل اللائحة الافتراضية وحفظها.")
       st.rerun()
@@ -2050,8 +2139,13 @@ with t_settings:
                 "استبدال كامل (Replace All)",
             ],
             horizontal=True,
+            key="curr_imp_mode_radio",
         )
-        if st.button("💾 تطبيق وحفظ اللائحة المرفوعة", type="primary"):
+        if st.button(
+            "💾 تطبيق وحفظ اللائحة المرفوعة",
+            key="curr_apply_upload_btn",
+            type="primary",
+        ):
           if imp_mode.startswith("استبدال"):
             save_curriculum_df(parsed_curr)
           else:
@@ -2080,26 +2174,43 @@ with t_settings:
       "Summer",
       "➕ اسم Semester مخصص...",
   ]
-  picked_sem_opt = st.selectbox("اختر أو أضف Semester:", options=sem_choices)
+  picked_sem_opt = st.selectbox(
+      "اختر أو أضف Semester:",
+      options=sem_choices,
+      key="curr_add_sem_sel",
+  )
   if picked_sem_opt == "➕ اسم Semester مخصص...":
     f_sem = st.text_input(
         "اكتب اسم الـ Semester الجديد:",
         placeholder="مثال: Semester 7 أو Summer 2026",
+        key="curr_custom_sem_input",
     )
   else:
     f_sem = picked_sem_opt
 
   with st.form("adm_add_course", clear_on_submit=True):
     c1, c2, c3, c4 = st.columns([1.2, 1.2, 2.4, 1.0])
-    f_code = c2.text_input("Course Code", placeholder="DFP 311")
-    f_name = c3.text_input("Course Name", placeholder="Fixed Prosthodontics I")
-    f_hrs = c4.number_input("Credits", min_value=1, max_value=6, value=2)
+    f_code = c2.text_input(
+        "Course Code", placeholder="DFP 311", key="add_c_code_input"
+    )
+    f_name = c3.text_input(
+        "Course Name",
+        placeholder="Fixed Prosthodontics I",
+        key="add_c_name_input",
+    )
+    f_hrs = c4.number_input(
+        "Credits", min_value=1, max_value=6, value=2, key="add_c_hrs_input"
+    )
     c1.markdown(f"**Semester:** `{f_sem}`")
 
     c5, c6, c7 = st.columns([1.2, 2.2, 2.2])
-    f_has_lab = c5.selectbox("Has Lab?", ["Yes", "No"])
-    f_open = c6.text_input("Open Labs", placeholder="A3, A4, A5")
-    f_closed = c7.text_input("Closed Labs", placeholder="A1, A2")
+    f_has_lab = c5.selectbox("Has Lab?", ["Yes", "No"], key="add_c_haslab_sel")
+    f_open = c6.text_input(
+        "Open Labs", placeholder="A3, A4, A5", key="add_c_open_input"
+    )
+    f_closed = c7.text_input(
+        "Closed Labs", placeholder="A1, A2", key="add_c_closed_input"
+    )
 
     if st.form_submit_button("إضافة مقرر وحفظ", type="primary"):
       if f_sem.strip() and f_code.strip() and f_name.strip():
@@ -2125,7 +2236,11 @@ with t_settings:
       for _, r in curriculum_df.iterrows()
   ]
   if q_opts:
-    q_pick = st.selectbox("اختر مقرر للتحكم في لاباته:", options=q_opts)
+    q_pick = st.selectbox(
+        "اختر مقرر للتحكم في لاباته:",
+        options=q_opts,
+        key="curr_quick_lab_course_sel",
+    )
     q_idx = q_opts.index(q_pick)
     q_row = curriculum_df.iloc[q_idx]
     cur_open = split_labs_csv(q_row["Open_Labs"])
@@ -2140,9 +2255,15 @@ with t_settings:
       for i_l, lab_nm in enumerate(all_labs):
         is_op = lab_nm.upper() in {x.upper() for x in cur_open}
         with cols_l[i_l % len(cols_l)]:
-          chk = st.checkbox(lab_nm, value=is_op, key=f"adm_lab_{q_idx}_{lab_nm}")
+          chk = st.checkbox(
+              lab_nm, value=is_op, key=f"adm_lab_{q_idx}_{lab_nm}"
+          )
           (t_open if chk else t_closed).append(lab_nm)
-      if st.button("💾 حفظ حالة اللابات", type="primary"):
+      if st.button(
+          "💾 حفظ حالة اللابات",
+          key="curr_save_labs_btn",
+          type="primary",
+      ):
         curriculum_df.at[q_idx, "Open_Labs"] = ", ".join(t_open)
         curriculum_df.at[q_idx, "Closed_Labs"] = ", ".join(t_closed)
         save_curriculum_df(curriculum_df)
@@ -2152,20 +2273,32 @@ with t_settings:
   st.divider()
   st.markdown("### 📑 جدول اللائحة والـ Semesters الكامل")
   edited_curr = st.data_editor(
-      curriculum_df, num_rows="dynamic", use_container_width=True
+      curriculum_df,
+      num_rows="dynamic",
+      use_container_width=True,
+      key="curr_full_editor",
   )
-  if st.button("💾 حفظ جدول اللائحة بالكامل"):
+  if st.button("💾 حفظ جدول اللائحة بالكامل", key="curr_save_full_btn"):
     save_curriculum_df(edited_curr)
     st.success("تم الحفظ.")
     st.rerun()
 
 with t_plans:
+  if "proposed_df_state" not in st.session_state:
+    p_df = load_df("Proposed_Plans")
+    if not p_df.empty and "Plan_Status" not in p_df.columns:
+      p_df["Plan_Status"] = "Locked"
+    st.session_state.proposed_df_state = p_df
+  proposed_df = st.session_state.proposed_df_state
+
   if proposed_df.empty:
     st.info("لا توجد خطط مسجلة بعد.")
   else:
     st.dataframe(proposed_df, use_container_width=True, hide_index=True)
-    sid_u = clean_id(st.text_input("كود الطالب لفك القفل:"))
-    if st.button("🔓 فك القفل عن الطالب") and sid_u:
+    sid_u = clean_id(
+        st.text_input("كود الطالب لفك القفل:", key="plans_unlock_sid_input")
+    )
+    if st.button("🔓 فك القفل عن الطالب", key="plans_unlock_btn") and sid_u:
       upd_p = proposed_df.copy()
       mask = upd_p["Student_ID"].apply(clean_id) == sid_u
       if mask.any():
@@ -2177,5 +2310,6 @@ with t_plans:
         replace_sheet(
             "Proposed_Plans", [PROPOSED_PLAN_HEADERS] + upd_p.values.tolist()
         )
+        st.session_state.proposed_df_state = upd_p.copy()
         st.success(f"تم فك القفل عن {sid_u}.")
         st.rerun()
