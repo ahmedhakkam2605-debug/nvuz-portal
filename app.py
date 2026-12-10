@@ -546,7 +546,7 @@ def build_sections_multi_pdf_bytes(sections_list: list, report_type: str, includ
         extra_empty_cells = "<td></td><td></td>"
         title_ar = "كشف حضور العملي النهائي (Final Practical Presence)"
     else:
-        extra_headers = '<th style="width: 22%;">الدرجة</th><th style="width: 20%;">ملاحظات</th>'
+        extra_headers = '<th style="width: 20%;">الدرجة</th><th style="width: 22%;">التوقيع</th>'
         extra_empty_cells = "<td></td><td></td>"
         title_ar = "كشف درجات العملي النهائي (Final Practical Grades)"
 
@@ -784,7 +784,6 @@ def analyze_exam_conflicts(
     sch["Session_Time"] = sch["Session_Time"].fillna("").astype(str).str.strip()
     sch["Course_Key"] = sch["Course"].apply(normalize_course_key)
 
-    # بناء خريطة Course_Key -> قائمة المواعيد
     course_slots = {}
     for _, r in sch.iterrows():
         ck = r["Course_Key"]
@@ -798,7 +797,6 @@ def analyze_exam_conflicts(
             "sort_key": _parse_date_for_sort(r["Date"], r["Day"]),
         })
 
-    # ربط الطلاب بالمواد
     reg_work = reg_df.copy()
     code_col = _pick_col(reg_work, ["Code", "Student_ID", "ID"])
     name_col = _pick_col(reg_work, ["Student Name", "Student_Name", "Name"])
@@ -809,7 +807,6 @@ def analyze_exam_conflicts(
     reg_work["_course"] = reg_work[crs_col].fillna("").astype(str).str.strip() if crs_col else ""
     reg_work["_ckey"] = reg_work["_course"].apply(normalize_course_key)
 
-    # خريطة الطالب -> المرشد الأكاديمي
     student_to_advisor = {}
     if not adv_df.empty:
         a_id_col = _pick_col(adv_df, ["Student_ID", "Code", "ID"])
@@ -858,7 +855,6 @@ def analyze_exam_conflicts(
 
         exams.sort(key=lambda x: (x["sort_key"][0], x["sort_key"][1], x["sort_key"][2], x["session"]))
 
-        # 1) Same Session / Time overlap
         by_day_session = {}
         for ex in exams:
             key = (ex["date"].lower() or ex["day"].lower(), ex["session"].lower())
@@ -878,7 +874,6 @@ def analyze_exam_conflicts(
                 "Conflicting_Courses": " | ".join(x["course"] for x in grp),
             })
 
-        # 2) Same Day overlap (> 1 exam in 1 day)
         by_day = {}
         for ex in exams:
             dkey = ex["date"].lower() or ex["day"].lower()
@@ -898,7 +893,6 @@ def analyze_exam_conflicts(
                 "Courses": " | ".join(x["course"] for x in grp),
             })
 
-        # 3) Consecutive / 2-Day Exams
         dated_days = sorted(
             [(ex["sort_key"][1], ex["sort_key"][2], ex["day"], ex["date"], ex["course"], ex["session"])
              for ex in exams if ex["sort_key"][1] != pd.Timestamp.max],
@@ -1338,6 +1332,7 @@ with tab5:
                             df_ex["الحضور / التوقيع"] = ""
                         else:
                             df_ex["الدرجة"] = ""
+                            df_ex["التوقيع"] = ""
                         df_ex.to_excel(writer, sheet_name=safe_tab, index=False)
 
                 st.download_button(
