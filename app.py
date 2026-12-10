@@ -797,7 +797,7 @@ def build_course_pdf_bytes(
     event_title: str,
     course_full: str,
     students_df: pd.DataFrame,
-    export_mode: str = "قايمة (لجنة امتحانية)",
+    export_mode: str = "كشف بسيط (لستة + توقيع كتابي)",
 ) -> bytes:
     course_code, course_name = split_course_code_name(course_full)
     course_display = (
@@ -825,8 +825,8 @@ def build_course_pdf_bytes(
         rows_html += f"""
         <tr>
             <td>{idx + 1}</td>
-            <td>{html.escape(row["_sid"])}</td>
-            <td>{html.escape(row["_sname"])}</td>
+            <td style="direction:ltr; text-align:center;">{html.escape(row["_sid"])}</td>
+            <td style="text-align:right;">{html.escape(row["_sname"])}</td>
             <td></td>
         </tr>
         """
@@ -866,28 +866,9 @@ def build_course_pdf_bytes(
     <div class="top-left">{left_logo_html}</div>
   </div>
   <div class="event-title">{html.escape(event_title)}</div>
-  <table class="meta-table">
-    <tr>
-      <td class="label-cell">Subject</td>
-      <td class="val-cell">{html.escape(course_name)}</td>
-      <td class="label-cell">Date</td>
-      <td class="val-cell"></td>
-    </tr>
-    <tr>
-      <td class="label-cell">Code</td>
-      <td class="val-cell">{html.escape(course_code)}</td>
-      <td class="label-cell">Time</td>
-      <td class="val-cell"></td>
-    </tr>
-    <tr>
-      <td class="label-cell"></td>
-      <td class="val-cell"></td>
-      <td class="label-cell">Location</td>
-      <td class="val-cell"></td>
-    </tr>
-  </table>
+  <div class="course-heading">{html.escape(course_display)}</div>
   <div class="sub-bar">
-    <div class="sub-bar-right">اسم المراقب : ........................................</div>
+    <div class="sub-bar-right">كود المادة: {html.escape(course_code or "—")}</div>
     <div class="sub-bar-left">عدد الطلاب : ({total_count})</div>
   </div>
   <table class="students-table">
@@ -903,26 +884,6 @@ def build_course_pdf_bytes(
       {rows_html}
     </tbody>
   </table>
-  <div class="counts-bar">
-    <div class="counts-right">عدد الحضور : .................</div>
-    <div class="counts-left">عدد الغياب : .................</div>
-  </div>
-  <table class="absence-table">
-    <thead>
-      <tr>
-        <th rowspan="4" style="width: 15%; vertical-align: middle;">الغياب</th>
-        <th style="width: 25%;">ID</th>
-        <th style="width: 60%;">الاسم</th>
-      </tr>
-      <tr><td></td><td></td></tr>
-      <tr><td></td><td></td></tr>
-      <tr><td></td><td></td></tr>
-    </thead>
-  </table>
-  <div class="sig-footer">
-    <div class="sig-right">توقيع مراقب اللجنة</div>
-    <div class="sig-left">توقيع أستاذ المقرر</div>
-  </div>
 """
 
     html_content = f"""<!DOCTYPE html>
@@ -939,16 +900,20 @@ def build_course_pdf_bytes(
     font-family: 'Segoe UI', Tahoma, Arial, sans-serif;
     color: #111111; background-color: #ffffff; font-size: 10.5pt; line-height: 1.45;
   }}
-  .top-header {{ display: table; width: 100%; margin-bottom: 6px; }}
+  .top-header {{
+    display: table; width: 100%; margin-bottom: 6px;
+    padding-bottom: 8px; border-bottom: 1.5px solid #1a1a1a;
+  }}
   .top-right {{ display: table-cell; width: 25%; text-align: right; vertical-align: middle; }}
   .top-center {{ display: table-cell; width: 35%; text-align: center; vertical-align: middle; }}
   .top-left {{ display: table-cell; width: 40%; text-align: left; vertical-align: middle; }}
-  .event-title {{ text-align: center; font-size: 13.5pt; font-weight: bold; margin: 8px 0 12px 0; }}
-  table.meta-table {{ width: 100%; border-collapse: collapse; margin-bottom: 10px; direction: ltr; }}
-  table.meta-table td {{ border: 1px solid #1a1a1a; padding: 6px 8px; text-align: center; font-size: 10pt; }}
-  table.meta-table td.label-cell {{ font-weight: bold; width: 15%; background-color: #f3f4f6; }}
-  table.meta-table td.val-cell {{ width: 35%; font-weight: bold; }}
-  .sub-bar {{ display: table; width: 100%; margin: 8px 0; font-weight: bold; font-size: 9.5pt; }}
+  .event-title {{ text-align: center; font-size: 13.5pt; font-weight: bold; margin: 8px 0 4px 0; }}
+  .course-heading {{ text-align: center; font-size: 12pt; font-weight: bold; color: #1f2937; margin-bottom: 10px; }}
+  .sub-bar {{
+    display: table; width: 100%; margin: 6px 0 10px 0;
+    background-color: #f3f4f6; border: 1px solid #1a1a1a;
+    padding: 6px 10px; font-weight: bold; font-size: 10pt;
+  }}
   .sub-bar-right {{ display: table-cell; text-align: right; width: 55%; }}
   .sub-bar-left {{ display: table-cell; text-align: left; width: 45%; }}
   table.students-table {{ width: 100%; border-collapse: collapse; margin-bottom: 14px; }}
@@ -957,17 +922,6 @@ def build_course_pdf_bytes(
   }}
   table.students-table th {{ background-color: #eceff1; font-weight: bold; font-size: 9.5pt; }}
   tr {{ page-break-inside: avoid; }}
-  .counts-bar {{ display: table; width: 100%; margin: 8px 0; font-weight: bold; font-size: 9.5pt; }}
-  .counts-right {{ display: table-cell; text-align: right; width: 50%; }}
-  .counts-left {{ display: table-cell; text-align: left; width: 50%; }}
-  table.absence-table {{ width: 100%; border-collapse: collapse; margin-bottom: 16px; }}
-  table.absence-table th, table.absence-table td {{
-    border: 1px solid #1a1a1a; padding: 5px 6px; text-align: center; font-size: 9.5pt; height: 24px;
-  }}
-  table.absence-table th {{ background-color: #eceff1; font-weight: bold; }}
-  .sig-footer {{ display: table; width: 100%; margin-top: 16px; font-weight: bold; font-size: 10.5pt; }}
-  .sig-right {{ display: table-cell; text-align: center; width: 50%; }}
-  .sig-left {{ display: table-cell; text-align: center; width: 50%; }}
   .sig-footer-single {{
     width: 45%; margin: 22px auto 0 0; text-align: center;
     font-weight: bold; font-size: 10.5pt; page-break-inside: avoid;
@@ -1854,8 +1808,8 @@ with tab5:
         if not req_ev.empty and crs_col:
             st.markdown("### 📄 تصدير كشوفات للطباعة (Print / Save as PDF)")
             pdf_mode = st.radio(
-                "هل الكشف المطلوب تصديره **تظلم** أم **قايمة (لجنة امتحانية)**؟",
-                ["قايمة (لجنة امتحانية)", "تظلم"],
+                "نوع الكشف:",
+                ["كشف بسيط (لستة + توقيع كتابي)", "تظلم"],
                 horizontal=True,
                 key="pdf_export_mode",
             )
