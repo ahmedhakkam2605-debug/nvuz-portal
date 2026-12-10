@@ -4,3 +4,6 @@ openpyxl
 xlrd
 requests
 weasyprint
+pillow
+pypdfium2
+pytesseract
