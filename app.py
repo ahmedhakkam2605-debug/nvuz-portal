@@ -1,30 +1,24 @@
+from difflib import SequenceMatcher
 import html
 import io
 import os
 import re
-import time
 import zipfile
 import pandas as pd
-import requests
-from requests.exceptions import ReadTimeout, RequestException
 import streamlit as st
 from weasyprint import HTML
 
-st.set_page_config(page_title="إدارة الكشوفات وجدولة الامتحانات", layout="wide")
-
-
-def get_secret(key: str, default: str = "") -> str:
-    try:
-        if key in st.secrets:
-            return str(st.secrets[key]).strip()
-    except Exception:
-        pass
-    return str(os.environ.get(key, default)).strip()
-
-
-DEFAULT_ACK_NOTE = (
-    "تمت مراجعة المقررات المسجلة أعلاه وتوقيع الطلاب بالعلم والموافقة على التسجيل."
+from local_db import (
+    DEFAULT_ACK_NOTE,
+    get_settings,
+    init_db,
+    load_df,
+    replace_table_from_df,
+    save_settings,
 )
+
+st.set_page_config(page_title="إدارة الكشوفات وجدولة الامتحانات (أوفلاين)", layout="wide")
+init_db()
 
 
 def clean_id(val) -> str:
@@ -40,25 +34,74 @@ def normalize_name(name: str) -> str:
     return " ".join(str(name).lower().split())
 
 
+def extract_course_code_and_title(text: str) -> tuple:
+    """يستخرج (الكود, الاسم) بأشكال متعددة وينظف الزوائد والرموز."""
+    if text is None or pd.isna(text):
+        return "", ""
+    s = " ".join(str(text).strip().split())
+    if not s:
+        return "", ""
+
+    # لو فيه صيغة Course | Code أو Code | Course
+    if "|" in s:
+        p0, p1 = [x.strip() for x in s.split("|", 1)]
+        if re.match(r"^[A-Za-z]{2,6}\s*\d{2,4}[A-Za-z]?$", p0, flags=re.IGNORECASE):
+            return " ".join(p0.upper().split()), " ".join(p1.split())
+        if re.match(r"^[A-Za-z]{2,6}\s*\d{2,4}[A-Za-z]?$", p1, flags=re.IGNORECASE):
+            return " ".join(p1.upper().split()), " ".join(p0.split())
+        s = f"{p0} - {p1}".strip(" -")
+
+    # صيغة الاسم متبوعاً بالكود بين قوسين: Pharmacology II (DPC 222)
+    m_paren = re.search(r"\(([A-Za-z]{2,6}\s*\d{2,4}[A-Za-z]?)\)", s)
+    if m_paren:
+        code = " ".join(m_paren.group(1).upper().split())
+        title = re.sub(r"\s*\([^)]*\)\s*", " ", s).strip(" -|–—")
+        title = re.sub(r"\s*[-–—]+\s*$", "", title).strip()
+        return code, " ".join(title.split())
+
+    # صيغة الكود في البداية متبوعاً بداش أو نقطتين: DPC 222 - Pharmacology II
+    m_prefix = re.match(r"^([A-Za-z]{2,6}\s*\d{2,4}[A-Za-z]?)\s*[-–—:|]+\s*(.+)$", s)
+    if m_prefix:
+        code = " ".join(m_prefix.group(1).upper().split())
+        title = re.sub(r"\s*[-–—]+\s*$", "", m_prefix.group(2).strip()).strip()
+        return code, " ".join(title.split())
+
+    # صيغة الاسم متبوعاً بداش ثم الكود في النهاية: Pharmacology II - DPC 222
+    m_suffix = re.match(r"^(.+?)\s*[-–—]+\s*([A-Za-z]{2,6}\s*\d{2,4}[A-Za-z]?)$", s)
+    if m_suffix:
+        title = " ".join(m_suffix.group(1).strip().split())
+        code = " ".join(m_suffix.group(2).upper().split())
+        return code, title
+
+    return "", " ".join(s.split())
+
+
+def format_code_dash_name(text: str) -> str:
+    """يرجع الصيغة المرتبة: 'CODE - Course Name' أو الاسم منظفاً لو مفيش كود."""
+    code, title = extract_course_code_and_title(text)
+    if code and title:
+        return f"{code} - {title}"
+    if code:
+        return code
+    return title or str(text or "").strip()
+
+
 def normalize_course_key(text: str) -> str:
     """يستخرج ويطبع كود المادة أو اسمها للمطابقة المرنة بين الجداول."""
     if text is None or pd.isna(text):
         return ""
-    s = str(text).strip()
-    m = re.search(r"\(([A-Za-z]{2,6}\s*\d{2,4}[A-Za-z]?)\)", s)
-    if m:
-        code_only = re.sub(r"\s+", "", m.group(1).upper())
-        return code_only
-    if "|" in s:
-        s = s.split("|", 1)[0].strip()
-    return re.sub(r"\s+", "", s.upper())
+    code, title = extract_course_code_and_title(text)
+    if code:
+        return re.sub(r"\s+", "", code.upper())
+    return re.sub(r"\s+", "", title.upper())
 
 
 def split_course_code_name(course_full: str):
     if "|" in course_full:
         parts = course_full.split("|", 1)
         return parts[0].strip(), parts[1].strip()
-    return "", course_full.strip()
+    code, title = extract_course_code_and_title(course_full)
+    return code, title
 
 
 def _pick_col(df: pd.DataFrame, candidates: list, fallback_idx: int = None) -> str:
@@ -70,85 +113,6 @@ def _pick_col(df: pd.DataFrame, candidates: list, fallback_idx: int = None) -> s
     if fallback_idx is not None and 0 <= fallback_idx < len(df.columns):
         return df.columns[fallback_idx]
     return ""
-
-
-def call_sheet_api(action: str, sheet_name: str, rows=None, timeout: int = 35, retries: int = 1) -> dict:
-    url = get_secret("apps_script_url")
-    token = get_secret("apps_script_token")
-    payload = {"token": token, "action": action, "sheet": sheet_name}
-    if rows is not None:
-        payload["rows"] = rows
-
-    for attempt in range(retries + 1):
-        try:
-            resp = requests.post(url, json=payload, timeout=timeout)
-            resp.raise_for_status()
-            data = resp.json()
-            if data.get("status") != "ok":
-                st.error(f"رد السيرفر ({sheet_name}): {data}")
-                st.stop()
-            return data
-        except ReadTimeout:
-            if attempt < retries:
-                time.sleep(1.0)
-                continue
-            st.warning(
-                f"استجابة Google Apps Script تأخرت لـ ({sheet_name}). اضغط (🔄 تحديث البيانات) أو جرّب مرة أخرى بعد قليل."
-            )
-            st.stop()
-        except RequestException as e:
-            st.error(f"تعذر الاتصال بـ Google Sheets ({sheet_name}): {e}")
-            st.stop()
-
-
-@st.cache_data(ttl=300, show_spinner=False)
-def _cached_get_all(sheet_name: str) -> list:
-    res = call_sheet_api("get_all", sheet_name, timeout=35, retries=1)
-    return res.get("records", [])
-
-
-def load_df(sheet_name: str) -> pd.DataFrame:
-    records = _cached_get_all(sheet_name)
-    return pd.DataFrame(records)
-
-
-def replace_sheet(sheet_name: str, rows: list):
-    clean_rows = []
-    for r in rows:
-        clean_rows.append([
-            "" if pd.isna(cell) else (
-                cell.strftime("%Y-%m-%d %H:%M:%S") if hasattr(cell, "strftime") else str(cell)
-            )
-            for cell in r
-        ])
-    call_sheet_api("replace_all", sheet_name, rows=clean_rows, timeout=75, retries=1)
-    _cached_get_all.clear()
-
-
-def get_settings() -> dict:
-    defaults = {
-        "event_name": "Makeup Exam - Fall 2026",
-        "registration_status": "Open",
-        "max_courses_per_student": "5",
-        "acknowledgment_note": DEFAULT_ACK_NOTE,
-    }
-    try:
-        df = load_df("Settings")
-    except Exception:
-        return defaults
-    if df.empty or "Key" not in df.columns or "Value" not in df.columns:
-        return defaults
-    for _, row in df.iterrows():
-        k = "" if pd.isna(row["Key"]) else str(row["Key"]).strip()
-        v = "" if pd.isna(row["Value"]) else str(row["Value"]).strip()
-        if k:
-            defaults[k] = v
-    return defaults
-
-
-def save_settings(settings_dict: dict):
-    rows = [["Key", "Value"]] + [[k, str(v)] for k, v in settings_dict.items()]
-    replace_sheet("Settings", rows)
 
 
 def split_cell_names(raw_text: str, reference_advisors: list = None) -> list:
@@ -328,6 +292,80 @@ def parse_schedule_excel_bytes(file_bytes: bytes, file_name: str) -> pd.DataFram
     return pd.concat(frames, ignore_index=True).fillna("")
 
 
+def find_unmatched_course_suggestions(schedule_df: pd.DataFrame, reg_df: pd.DataFrame) -> list:
+    """
+    يكتشف أي مادة في جدول الامتحانات لم يحدث لها تطابق مباشر في Course Registration
+    (مثل: Faculty Elective أو صياغة مختلفة) ويرشح أقرب مادة من ملف التسجيل لكي يسأل المستخدم ويؤكد.
+    """
+    if schedule_df.empty or reg_df.empty:
+        return []
+
+    crs_col = _pick_col(reg_df, ["Course", "course"])
+    if not crs_col:
+        return []
+
+    reg_courses = sorted(
+        {str(x).strip() for x in reg_df[crs_col].dropna() if str(x).strip()},
+        key=lambda s: format_code_dash_name(s).lower(),
+    )
+    if not reg_courses:
+        return []
+
+    reg_by_key = {}
+    reg_entries = []
+    for rc in reg_courses:
+        rk = normalize_course_key(rc)
+        if rk:
+            reg_by_key.setdefault(rk, []).append(rc)
+        rcode, rtitle = extract_course_code_and_title(rc)
+        rt_norm = re.sub(r"[^a-z0-9\u0600-\u06ff\s]", " ", (rtitle or rc).lower())
+        rt_norm = " ".join(rt_norm.split())
+        rt_tokens = {w for w in rt_norm.split() if len(w) > 2}
+        reg_entries.append((rc, rcode.upper(), rt_norm, rt_tokens))
+
+    sched_courses = sorted(
+        {str(x).strip() for x in schedule_df["Course"].dropna() if str(x).strip()},
+        key=lambda s: s.lower(),
+    )
+
+    suggestions = []
+    for sc in sched_courses:
+        sk = normalize_course_key(sc)
+        if sk and sk in reg_by_key:
+            continue
+
+        scode, stitle = extract_course_code_and_title(sc)
+        st_norm = re.sub(r"[^a-z0-9\u0600-\u06ff\s]", " ", (stitle or sc).lower())
+        st_norm = " ".join(st_norm.split())
+        st_tokens = {w for w in st_norm.split() if len(w) > 2}
+
+        best_rc = reg_courses[0]
+        best_score = 0.0
+        for rc, rcode, rt_norm, rt_tokens in reg_entries:
+            seq_ratio = SequenceMatcher(None, st_norm, rt_norm).ratio()
+            token_overlap = (
+                len(st_tokens & rt_tokens) / max(1, len(st_tokens | rt_tokens))
+                if (st_tokens or rt_tokens)
+                else 0.0
+            )
+            code_bonus = 0.25 if (scode and rcode and scode.replace(" ", "") == rcode.replace(" ", "")) else 0.0
+            score = (0.60 * seq_ratio) + (0.35 * token_overlap) + code_bonus
+            if score > best_score:
+                best_score = score
+                best_rc = rc
+
+        sug_code, _ = extract_course_code_and_title(best_rc)
+        suggestions.append({
+            "schedule_course": sc,
+            "suggested_course": best_rc,
+            "suggested_code": sug_code,
+            "similarity_pct": min(99, int(round(best_score * 100))),
+            "all_reg_courses": reg_courses,
+        })
+
+    return suggestions
+
+
 def _get_logos_html():
     base_dir = os.path.dirname(os.path.abspath(__file__))
     right_logo_path = os.path.join(base_dir, "logo_right.png")
@@ -336,22 +374,22 @@ def _get_logos_html():
     if os.path.exists(right_logo_path):
         right_logo_html = (
             f'<img src="file://{right_logo_path}" alt="Right Logo" '
-            f'style="height: 58px; width: auto; object-fit: contain;">'
+            f'style="height: 54px; width: auto; object-fit: contain;">'
         )
     else:
         right_logo_html = (
             '<div style="display:inline-block;border:1.5px solid #222;'
-            'padding:6px 12px;font-weight:bold;">NVU</div>'
+            'padding:5px 10px;font-weight:bold;">NVU</div>'
         )
 
     if os.path.exists(left_logo_path):
         left_logo_html = (
             f'<img src="file://{left_logo_path}" alt="Left Logo" '
-            f'style="height: 46px; width: auto; object-fit: contain;">'
+            f'style="height: 42px; width: auto; object-fit: contain;">'
         )
     else:
         left_logo_html = (
-            '<div style="font-size:9pt;font-weight:bold;">'
+            '<div style="font-size:8.5pt;font-weight:bold;">'
             "Faculty of Oral and Dental Medicine<br>كلية طب الفم والأسنان</div>"
         )
     return base_dir, right_logo_html, left_logo_html
@@ -730,6 +768,12 @@ def build_sections_multi_pdf_bytes(sections_list: list, report_type: str, includ
     return HTML(string=full_html, base_url=base_dir).write_pdf()
 
 
+def _format_conflict_course_list(raw_courses_str: str) -> str:
+    parts = [p.strip() for p in str(raw_courses_str or "").split(" | ") if p.strip()]
+    formatted = [f"<div class='crs-line'>{html.escape(format_code_dash_name(p))}</div>" for p in parts]
+    return "".join(formatted)
+
+
 def build_advisor_conflicts_pdf_bytes(
     event_title: str,
     sess_df: pd.DataFrame,
@@ -737,12 +781,16 @@ def build_advisor_conflicts_pdf_bytes(
     selected_advisor: str = "الكل",
 ) -> bytes:
     """
-    يبني تقرير PDF رسمي بنفس تنسيق الجامعة للكشوفات يوضح تعارضات طلاب الامتحان
-    حسب المرشد الأكاديمي (اسم الطالب، ID، امتحانين في نفس الوقت، 3 امتحانات في نفس اليوم).
+    يبني تقرير PDF رسمي بتنسيق الجامعة للكشوفات يوضح تعارضات طلاب الامتحان للمرشد الأكاديمي:
+    - تنسيق مضغوط ومرتب (fit) بدون زوائد
+    - صيغة المادة: 'CODE - Course Name'
+    - إزالة عمود 3 امتحانات في نفس اليوم إذا لم يوجد طالب لديه 3 امتحانات أو أكثر في نفس اليوم
+    - توقيع المرشد الأكاديمي في الأسفل بدون عبارة إعداد الكنترول.
     """
     base_dir, right_logo_html, left_logo_html = _get_logos_html()
 
     student_map = {}
+    has_any_3plus = False
 
     if not sess_df.empty:
         for _, r in sess_df.iterrows():
@@ -751,9 +799,13 @@ def build_advisor_conflicts_pdf_bytes(
             adv = str(r.get("Academic_Advisor", "غير محدد")).strip() or "غير محدد"
             key = (adv, sid, sname)
             student_map.setdefault(key, {"same_time": [], "same_day_3plus": []})
-            slot_txt = f"{r.get('Day', '')} {r.get('Date', '')} ({r.get('Session_Time', '')})".strip()
-            crs_txt = str(r.get("Conflicting_Courses", "")).replace(" | ", "<br>")
-            entry_html = f"<div><strong>{html.escape(slot_txt)}:</strong><br>{crs_txt}</div>"
+            slot_txt = " ".join(
+                str(x).strip()
+                for x in [r.get("Day", ""), r.get("Date", ""), f"({r.get('Session_Time', '')})" if str(r.get("Session_Time", "")).strip() else ""]
+                if str(x).strip()
+            )
+            crs_html = _format_conflict_course_list(r.get("Conflicting_Courses", ""))
+            entry_html = f"<div class='slot-box'><div class='slot-head'>{html.escape(slot_txt)}</div>{crs_html}</div>"
             if entry_html not in student_map[key]["same_time"]:
                 student_map[key]["same_time"].append(entry_html)
 
@@ -761,14 +813,19 @@ def build_advisor_conflicts_pdf_bytes(
         for _, r in day_df.iterrows():
             cnt = int(r.get("Exams_In_Day", 0) or 0)
             if cnt >= 3:
+                has_any_3plus = True
                 sid = clean_id(r.get("Student_ID", ""))
                 sname = str(r.get("Student_Name", "")).strip()
                 adv = str(r.get("Academic_Advisor", "غير محدد")).strip() or "غير محدد"
                 key = (adv, sid, sname)
                 student_map.setdefault(key, {"same_time": [], "same_day_3plus": []})
-                slot_txt = f"{r.get('Day', '')} {r.get('Date', '')} ({cnt} مواد)".strip()
-                crs_txt = str(r.get("Courses", "")).replace(" | ", "<br>")
-                entry_html = f"<div><strong>{html.escape(slot_txt)}:</strong><br>{crs_txt}</div>"
+                slot_txt = " ".join(
+                    str(x).strip()
+                    for x in [r.get("Day", ""), r.get("Date", ""), f"({cnt} مواد)"]
+                    if str(x).strip()
+                )
+                crs_html = _format_conflict_course_list(r.get("Courses", ""))
+                entry_html = f"<div class='slot-box'><div class='slot-head'>{html.escape(slot_txt)}</div>{crs_html}</div>"
                 if entry_html not in student_map[key]["same_day_3plus"]:
                     student_map[key]["same_day_3plus"].append(entry_html)
 
@@ -782,32 +839,61 @@ def build_advisor_conflicts_pdf_bytes(
 
     pages_html = []
     for p_idx, (adv_name, items) in enumerate(grouped_by_adv.items()):
-        if not items:
-            rows_html = """
+        if has_any_3plus:
+            thead_html = """
             <tr>
-              <td colspan="4" style="padding: 14px; font-weight: bold;">
-                لا توجد تعارضات (امتحانين في نفس الوقت أو 3 امتحانات في نفس اليوم) لهذا المرشد.
+              <th style="width: 24%;">اسم الطالب</th>
+              <th style="width: 11%;">ID</th>
+              <th style="width: 37%;">امتحانين في نفس الوقت</th>
+              <th style="width: 28%;">3 امتحانات في نفس اليوم</th>
+            </tr>
+            """
+            empty_colspan = 4
+        else:
+            thead_html = """
+            <tr>
+              <th style="width: 27%;">اسم الطالب</th>
+              <th style="width: 13%;">ID</th>
+              <th style="width: 60%;">امتحانين في نفس الوقت</th>
+            </tr>
+            """
+            empty_colspan = 3
+
+        if not items:
+            rows_html = f"""
+            <tr>
+              <td colspan="{empty_colspan}" style="padding: 10px; font-weight: bold;">
+                لا توجد تعارضات في نفس الوقت لهذا المرشد الأكاديمي.
               </td>
             </tr>
             """
         else:
             rows_html = ""
             for sid, sname, data_d in items:
-                same_time_cell = "<hr style='border:none;border-top:1px dashed #cbd5e1;margin:6px 0;'>".join(
+                same_time_cell = "<div class='slot-sep'></div>".join(
                     data_d["same_time"]
                 ) if data_d["same_time"] else "—"
-                day3_cell = "<hr style='border:none;border-top:1px dashed #cbd5e1;margin:6px 0;'>".join(
-                    data_d["same_day_3plus"]
-                ) if data_d["same_day_3plus"] else "—"
 
-                rows_html += f"""
-                <tr>
-                  <td style="text-align: right; font-weight: bold;">{html.escape(sname)}</td>
-                  <td>{html.escape(sid)}</td>
-                  <td style="text-align: left; direction: ltr;">{same_time_cell}</td>
-                  <td style="text-align: left; direction: ltr;">{day3_cell}</td>
-                </tr>
-                """
+                if has_any_3plus:
+                    day3_cell = "<div class='slot-sep'></div>".join(
+                        data_d["same_day_3plus"]
+                    ) if data_d["same_day_3plus"] else "—"
+                    rows_html += f"""
+                    <tr>
+                      <td class="st-name">{html.escape(sname)}</td>
+                      <td class="st-id">{html.escape(sid)}</td>
+                      <td class="st-conf">{same_time_cell}</td>
+                      <td class="st-conf">{day3_cell}</td>
+                    </tr>
+                    """
+                else:
+                    rows_html += f"""
+                    <tr>
+                      <td class="st-name">{html.escape(sname)}</td>
+                      <td class="st-id">{html.escape(sid)}</td>
+                      <td class="st-conf">{same_time_cell}</td>
+                    </tr>
+                    """
 
         page_break_cls = 'style="page-break-before: always;"' if p_idx > 0 else ""
         pages_html.append(f"""
@@ -821,19 +907,14 @@ def build_advisor_conflicts_pdf_bytes(
           <div class="advisor-banner">المرشد الأكاديمي: {html.escape(adv_name)}</div>
           <table class="students-table">
             <thead>
-              <tr>
-                <th style="width: 24%;">اسم الطالب</th>
-                <th style="width: 12%;">ID</th>
-                <th style="width: 36%;">امتحانين في نفس الوقت</th>
-                <th style="width: 28%;">3 امتحانات في نفس اليوم</th>
-              </tr>
+              {thead_html}
             </thead>
             <tbody>
               {rows_html}
             </tbody>
           </table>
           <div class="sig-footer">
-            <div class="sig-right">إعداد: كنترول الامتحانات / الإرشاد الأكاديمي</div>
+            <div class="sig-right">توقيع المرشد الأكاديمي: {html.escape(adv_name)} &nbsp;&nbsp;&nbsp; .............................................</div>
           </div>
         </div>
         """)
@@ -844,38 +925,45 @@ def build_advisor_conflicts_pdf_bytes(
 <meta charset="UTF-8">
 <style>
   *, *::before, *::after {{ box-sizing: border-box; }}
-  @page {{ size: A4; margin: 12mm 12mm; background-color: #ffffff; }}
+  @page {{ size: A4; margin: 10mm 11mm; background-color: #ffffff; }}
   body {{
     margin: 0; padding: 0;
     font-family: 'Noto Sans Arabic', 'Noto Naskh Arabic', Arial, sans-serif;
-    color: #111111; background-color: #ffffff; font-size: 9.5pt; line-height: 1.4;
+    color: #111111; background-color: #ffffff; font-size: 8.8pt; line-height: 1.32;
   }}
-  .top-header {{ display: table; width: 100%; margin-bottom: 6px; }}
+  .top-header {{ display: table; width: 100%; margin-bottom: 4px; }}
   .top-right {{ display: table-cell; width: 25%; text-align: right; vertical-align: middle; }}
   .top-center {{ display: table-cell; width: 35%; text-align: center; vertical-align: middle; }}
   .top-left {{ display: table-cell; width: 40%; text-align: left; vertical-align: middle; }}
   .event-title {{
     text-align: center; font-family: 'Noto Kufi Arabic', 'Noto Sans Arabic', sans-serif;
-    font-size: 13pt; font-weight: bold; margin: 6px 0 6px 0;
+    font-size: 12pt; font-weight: bold; margin: 4px 0 5px 0;
   }}
   .advisor-banner {{
     text-align: center; font-family: 'Noto Kufi Arabic', 'Noto Sans Arabic', sans-serif;
-    font-size: 11.5pt; font-weight: bold; color: #1f4e78;
+    font-size: 10.2pt; font-weight: bold; color: #1f4e78;
     border: 1px solid #1a1a1a; background-color: #f3f4f6;
-    padding: 5px 10px; margin-bottom: 10px;
+    padding: 4px 8px; margin-bottom: 8px;
   }}
-  table.students-table {{ width: 100%; border-collapse: collapse; margin-bottom: 14px; }}
+  table.students-table {{ width: 100%; border-collapse: collapse; margin-bottom: 10px; table-layout: fixed; }}
   table.students-table th, table.students-table td {{
-    border: 1px solid #1a1a1a; padding: 6px 7px; text-align: center; font-size: 9pt; vertical-align: top;
+    border: 1px solid #1a1a1a; padding: 4px 6px; font-size: 8.4pt; vertical-align: middle; word-wrap: break-word;
   }}
   table.students-table th {{
     font-family: 'Noto Kufi Arabic', 'Noto Sans Arabic', sans-serif;
-    background-color: #eceff1; font-weight: bold; vertical-align: middle;
+    background-color: #eceff1; font-weight: bold; text-align: center; padding: 5px 6px;
   }}
+  td.st-name {{ text-align: right; font-weight: bold; }}
+  td.st-id {{ text-align: center; font-weight: bold; }}
+  td.st-conf {{ text-align: left; direction: ltr; }}
+  .slot-head {{ font-weight: bold; font-size: 8pt; color: #111827; margin-bottom: 1px; }}
+  .crs-line {{ font-size: 8.2pt; color: #1f2937; padding-left: 4px; }}
+  .slot-sep {{ border-top: 1px dashed #cbd5e1; margin: 4px 0; }}
   tr {{ page-break-inside: avoid; }}
   .sig-footer {{
     display: table; width: 100%; margin-top: 16px;
     font-family: 'Noto Kufi Arabic', 'Noto Sans Arabic', sans-serif; font-weight: bold; font-size: 9.5pt;
+    page-break-inside: avoid;
   }}
   .sig-right {{ display: table-cell; text-align: right; width: 100%; }}
 </style>
@@ -1014,7 +1102,7 @@ def analyze_exam_conflicts(
                 "Date": grp[0]["date"],
                 "Session_Time": grp[0]["session"],
                 "Exams_Count": len(grp),
-                "Conflicting_Courses": " | ".join(x["course"] for x in grp),
+                "Conflicting_Courses": " | ".join(format_code_dash_name(x["course"]) for x in grp),
             })
 
         by_day = {}
@@ -1033,7 +1121,7 @@ def analyze_exam_conflicts(
                 "Date": grp[0]["date"],
                 "Exams_In_Day": len(grp),
                 "Sessions": " | ".join(x["session"] for x in grp),
-                "Courses": " | ".join(x["course"] for x in grp),
+                "Courses": " | ".join(format_code_dash_name(x["course"]) for x in grp),
             })
 
         dated_days = sorted(
@@ -1050,9 +1138,9 @@ def analyze_exam_conflicts(
                         "Student_Name": sname,
                         "Academic_Advisor": adv_name,
                         "Day_1": f"{dated_days[i][2]} ({dated_days[i][3]})",
-                        "Course_1": f"{dated_days[i][4]} [{dated_days[i][5]}]",
+                        "Course_1": f"{format_code_dash_name(dated_days[i][4])} [{dated_days[i][5]}]",
                         "Day_2": f"{dated_days[j][2]} ({dated_days[j][3]})",
-                        "Course_2": f"{dated_days[j][4]} [{dated_days[j][5]}]",
+                        "Course_2": f"{format_code_dash_name(dated_days[j][4])} [{dated_days[j][5]}]",
                         "Gap_Days": diff_days,
                     })
 
@@ -1067,7 +1155,7 @@ def analyze_exam_conflicts(
                 1 for x in two_day_rows if x["Student_ID"] == sid
             ),
             "Schedule_Details": " ; ".join(
-                f"{e['day']} {e['date']} ({e['session']}): {e['course']}" for e in exams
+                f"{e['day']} {e['date']} ({e['session']}): {format_code_dash_name(e['course'])}" for e in exams
             ),
         })
 
@@ -1081,22 +1169,24 @@ def analyze_exam_conflicts(
 
 # ---------------- Auth & Header ----------------
 
+settings = get_settings()
+
 if "authed" not in st.session_state:
     st.session_state.authed = False
 
 if not st.session_state.authed:
-    st.title("تسجيل دخول الإدارة")
+    st.title("تسجيل دخول الإدارة (وضع أوفلاين)")
+    st.caption("كلمة المرور الافتراضية لأول تشغيل: admin (يمكن تغييرها من تبويب الإعدادات).")
     pw = st.text_input("كلمة المرور:", type="password")
     if st.button("دخول", type="primary"):
-        if pw == get_secret("admin_password"):
+        if pw == settings.get("admin_password", "admin"):
             st.session_state.authed = True
             st.rerun()
         else:
             st.error("كلمة المرور غير صحيحة.")
     st.stop()
 
-settings = get_settings()
-st.title(f"إدارة — {settings['event_name']}")
+st.title(f"إدارة — {settings['event_name']} (Offline)")
 
 top_b1, top_b2, _ = st.columns([1, 1.5, 4])
 with top_b1:
@@ -1104,13 +1194,12 @@ with top_b1:
         st.session_state.authed = False
         st.rerun()
 with top_b2:
-    if st.button("🔄 تحديث البيانات"):
-        _cached_get_all.clear()
+    if st.button("🔄 تحديث العرض"):
         st.rerun()
 
 tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
     "⚙️ الإعدادات والتقديم",
-    "📤 رفع الإكسيل",
+    "📤 رفع واستيراد الإكسيل",
     "📊 متابعة المرشدين",
     "🖨️ تصدير PDF و Excel",
     "📋 كشوف السكاشن والـ Subgroups",
@@ -1136,35 +1225,60 @@ with tab1:
         value=settings.get("acknowledgment_note", DEFAULT_ACK_NOTE),
         height=110,
     )
+    new_pw = st.text_input(
+        "كلمة مرور الدخول المحلي:",
+        value=settings.get("admin_password", "admin"),
+        type="password",
+    )
     if st.button("حفظ الإعدادات", type="primary"):
         updated_settings = dict(settings)
         updated_settings["event_name"] = new_event.strip()
         updated_settings["registration_status"] = new_status
         updated_settings["max_courses_per_student"] = str(new_max)
         updated_settings["acknowledgment_note"] = new_ack.strip()
+        if new_pw.strip():
+            updated_settings["admin_password"] = new_pw.strip()
         save_settings(updated_settings)
-        st.success("تم حفظ الإعدادات ونص التقرير في Google Sheets.")
+        st.success("تم حفظ الإعدادات محلياً في قاعدة البيانات (exam_manager.db).")
         st.rerun()
 
 with tab2:
     c1, c2 = st.columns(2)
     with c1:
-        st.markdown("**ملف تسجيل المواد (.xls / .xlsx)**")
+        st.markdown("**1) ملف تسجيل المواد (.xls / .xlsx)**")
         reg_file = st.file_uploader("اختر الملف", type=["xls", "xlsx"], key="reg_up")
-        if reg_file and st.button("تحديث المواد"):
+        if reg_file and st.button("حفظ المواد محلياً"):
             df_reg = parse_registration_bytes(reg_file.getvalue(), reg_file.name)
             if not df_reg.empty:
-                replace_sheet("Registrations_Data", [df_reg.columns.tolist()] + df_reg.values.tolist())
-            st.success(f"تم تحديث {len(df_reg)} سجل (شامل السكاشن وأسماء المشرفين).")
+                replace_table_from_df("Registrations_Data", df_reg)
+            st.success(f"تم حفظ {len(df_reg)} سجل في قاعدة البيانات المحلية.")
 
     with c2:
-        st.markdown("**ملف المرشدين (.xls / .xlsx) — Code | Student Name | Academic Guide**")
+        st.markdown("**2) ملف المرشدين (.xls / .xlsx) — Code | Student Name | Academic Guide**")
         adv_file = st.file_uploader("اختر الملف", type=["xls", "xlsx"], key="adv_up")
-        if adv_file and st.button("تحديث المرشدين"):
+        if adv_file and st.button("حفظ المرشدين محلياً"):
             df_adv = parse_advisors_bytes(adv_file.getvalue(), adv_file.name)
             if not df_adv.empty:
-                replace_sheet("Advisors_Data", [df_adv.columns.tolist()] + df_adv.values.tolist())
-            st.success(f"تم تحديث {len(df_adv)} سجل.")
+                replace_table_from_df("Advisors_Data", df_adv)
+            st.success(f"تم حفظ {len(df_adv)} سجل في قاعدة البيانات المحلية.")
+
+    st.divider()
+    st.markdown("**3) استيراد اختياري لشيت طلبات المرشدين (Event_Requests) من Excel / CSV (لو منزّل من Google Sheets)**")
+    req_import_file = st.file_uploader(
+        "اختر ملف Event_Requests (.xlsx / .xls / .csv)",
+        type=["xlsx", "xls", "csv"],
+        key="req_imp_up",
+    )
+    if req_import_file and st.button("استيراد Event_Requests لقاعدة البيانات المحلية"):
+        if req_import_file.name.lower().endswith(".csv"):
+            df_req_imp = pd.read_csv(io.BytesIO(req_import_file.getvalue())).fillna("")
+        else:
+            df_req_imp = pd.read_excel(io.BytesIO(req_import_file.getvalue())).fillna("")
+        if not df_req_imp.empty:
+            replace_table_from_df("Event_Requests", df_req_imp)
+            st.success(f"تم استيراد {len(df_req_imp)} طلب بنجاح.")
+        else:
+            st.warning("الملف المرفوع فارغ.")
 
 with tab3:
     adv_df = load_df("Advisors_Data")
@@ -1198,12 +1312,12 @@ with tab3:
             summary["إجمالي المواد المسجلة"] = 0
         st.dataframe(summary, use_container_width=True)
     else:
-        st.info("لا توجد بيانات مرشدين بعد.")
+        st.info("لا توجد بيانات مرشدين بعد. ارفع ملف المرشدين من تبويب (رفع واستيراد الإكسيل).")
 
 with tab4:
     req_df = load_df("Event_Requests")
     if req_df.empty:
-        st.info("لا توجد طلبات مسجلة بعد.")
+        st.info("لا توجد طلبات مسجلة حالياً. يمكنك استيراد ملف Event_Requests من تبويب (رفع واستيراد الإكسيل) إن وجد.")
     else:
         ev_col = _pick_col(req_df, ["Event_Name", "event_name", "Event"])
         crs_col = _pick_col(req_df, ["Course", "course"])
@@ -1290,13 +1404,13 @@ with tab5:
     up_c1, up_c2 = st.columns(2)
     with up_c1:
         direct_reg_file = st.file_uploader(
-            "ملف تسجيل المواد (.xls / .xlsx) — اختياري لو مرفوع مسبقاً في Google Sheets",
+            "ملف تسجيل المواد (.xls / .xlsx) — اختياري لو محفوظ مسبقاً محلياً",
             type=["xls", "xlsx"],
             key="tab5_reg_up",
         )
     with up_c2:
         direct_adv_file = st.file_uploader(
-            "ملف المرشدين الأكاديميين (all advisors.xlsx) — اختياري لو مرفوع مسبقاً",
+            "ملف المرشدين الأكاديميين (all advisors.xlsx) — اختياري لو محفوظ مسبقاً",
             type=["xls", "xlsx"],
             key="tab5_adv_up",
         )
@@ -1321,7 +1435,7 @@ with tab5:
         reg_source_df = load_df("Registrations_Data")
 
     if reg_source_df.empty:
-        st.info("ارفع ملف تسجيل المواد (.xls / .xlsx) أعلاه أو حدّثه من تبويب (رفع الإكسيل).")
+        st.info("ارفع ملف تسجيل المواد (.xls / .xlsx) أعلاه أو احفظه من تبويب (رفع واستيراد الإكسيل).")
     elif "Section" not in reg_source_df.columns:
         st.warning("البيانات المحفوظة حالياً قديمة ولا تحتوي على عمود Section/Instructors. ارفع ملف التسجيل مرة واحدة لتحديثها.")
     else:
@@ -1371,7 +1485,7 @@ with tab5:
 
         if filter_mode.startswith("حسب اسم الدكتور"):
             if not reference_advisors:
-                st.warning("ارفع ملف all advisors.xlsx (أو حدّث المرشدين في تبويب رفع الإكسيل) لاعتماد الأسماء منه.")
+                st.warning("ارفع ملف all advisors.xlsx (أو احفظ المرشدين في تبويب رفع الإكسيل) لاعتماد الأسماء منه.")
             else:
                 sel_doc = st.selectbox("اختر اسم الدكتور / Advisor:", options=reference_advisors, key="tab5_doc_sel")
                 only_subs = st.checkbox("عرض الـ Subgroups فقط (استبعاد Group العام)", value=True, key="tab5_only_subs")
@@ -1506,40 +1620,36 @@ with tab6:
         )
     with u_col2:
         conflict_reg_file = st.file_uploader(
-            "2) ملف Course Registration (.xls / .xlsx) — اختياري لو مرفوع مسبقاً",
+            "2) ملف Course Registration (.xls / .xlsx) — اختياري لو محفوظ مسبقاً",
             type=["xls", "xlsx"],
             key="tab6_reg_file",
         )
     with u_col3:
         conflict_adv_file = st.file_uploader(
-            "3) ملف Academic Advisors (.xls / .xlsx) — اختياري لو مرفوع مسبقاً",
+            "3) ملف Academic Advisors (.xls / .xlsx) — اختياري لو محفوظ مسبقاً",
             type=["xls", "xlsx"],
             key="tab6_adv_file",
         )
 
-    if conflict_sched_file is not None:
-        sched_df = parse_schedule_excel_bytes(conflict_sched_file.getvalue(), conflict_sched_file.name)
-    else:
-        sched_df = pd.DataFrame(columns=["Day", "Date", "Session_Time", "Course", "Notes", "Source"])
-
-    st.markdown("### 📝 جدول مواعيد الامتحانات المرفوع من الإكسيل (يمكنك التعديل المباشر)")
-    edited_sched_df = st.data_editor(
-        sched_df,
-        num_rows="dynamic",
-        use_container_width=True,
-        key="tab6_sched_editor",
+    sched_upload_sig = (
+        f"{conflict_sched_file.name}:{len(conflict_sched_file.getvalue())}"
+        if conflict_sched_file is not None
+        else ""
     )
+    if st.session_state.get("tab6_last_sched_sig") != sched_upload_sig:
+        st.session_state.tab6_last_sched_sig = sched_upload_sig
+        if conflict_sched_file is not None:
+            st.session_state.tab6_working_sched_df = parse_schedule_excel_bytes(
+                conflict_sched_file.getvalue(), conflict_sched_file.name
+            )
+        else:
+            st.session_state.tab6_working_sched_df = pd.DataFrame(
+                columns=["Day", "Date", "Session_Time", "Course", "Notes", "Source"]
+            )
 
-    if not edited_sched_df.empty:
-        tmpl_buf = io.BytesIO()
-        with pd.ExcelWriter(tmpl_buf, engine="openpyxl") as writer:
-            edited_sched_df.to_excel(writer, index=False, sheet_name="Exam_Schedule")
-        st.download_button(
-            "📥 حفظ نسخة من جدول الامتحانات المعدّل (.xlsx)",
-            data=tmpl_buf.getvalue(),
-            file_name="Exam_Schedule_Reviewed.xlsx",
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            key="tab6_save_sched_xl",
+    if "tab6_working_sched_df" not in st.session_state:
+        st.session_state.tab6_working_sched_df = pd.DataFrame(
+            columns=["Day", "Date", "Session_Time", "Course", "Notes", "Source"]
         )
 
     reg_for_conflict = (
@@ -1552,6 +1662,77 @@ with tab6:
         if conflict_adv_file is not None
         else load_df("Advisors_Data")
     )
+
+    # فحص أي مادة لم يحدث لها correlation مباشر مع Course Registration وسؤال المستخدم لتأكيدها
+    unmatched_items = find_unmatched_course_suggestions(
+        st.session_state.tab6_working_sched_df, reg_for_conflict
+    )
+    if unmatched_items:
+        st.markdown("### ❓ تأكيد الكورسات غير المطابقة مع Course Registration")
+        st.caption(
+            "المواد التالية مكتوبة في الجدول بطريقة مختلفة أو عامة (مثل Faculty Elective) ولم تطابق مادة مباشرة في التسجيل. راجع الاقتراح واختر المادة الصحيحة ثم أكد التعديل."
+        )
+        chosen_replacements = {}
+        for idx_u, item_u in enumerate(unmatched_items):
+            all_opts = item_u["all_reg_courses"]
+            sugg = item_u["suggested_course"]
+            sugg_fmt = format_code_dash_name(sugg)
+            default_ix = all_opts.index(sugg) if sugg in all_opts else 0
+
+            rc1, rc2, rc3 = st.columns([2.3, 3.0, 0.9])
+            with rc1:
+                st.markdown(f"**المادة في الجدول:** `{item_u['schedule_course']}`")
+                st.markdown(f"هل تقصد: **`{sugg_fmt}`**؟ *(تطابق {item_u['similarity_pct']}%)*")
+            with rc2:
+                picked_target = st.selectbox(
+                    "اختر المادة المطابقة من Course Registration:",
+                    options=all_opts,
+                    index=default_ix,
+                    format_func=format_code_dash_name,
+                    key=f"tab6_match_pick_{idx_u}_{item_u['schedule_course']}",
+                )
+            with rc3:
+                confirm_chk = st.checkbox(
+                    "أيوه هي",
+                    value=True,
+                    key=f"tab6_match_chk_{idx_u}_{item_u['schedule_course']}",
+                )
+            if confirm_chk:
+                chosen_replacements[item_u["schedule_course"]] = picked_target
+
+        if chosen_replacements and st.button(
+            "✅ تأكيد وتحديث المواد في الجدول",
+            type="secondary",
+            key="tab6_apply_matches",
+        ):
+            w_df = st.session_state.tab6_working_sched_df.copy()
+            w_df["Course"] = w_df["Course"].apply(
+                lambda c: chosen_replacements.get(str(c).strip(), c)
+            )
+            st.session_state.tab6_working_sched_df = w_df
+            st.success("تم اعتماد وتعديل المواد في الجدول بنجاح.")
+            st.rerun()
+
+    st.markdown("### 📝 جدول مواعيد الامتحانات المرفوع من الإكسيل (يمكنك التعديل المباشر)")
+    edited_sched_df = st.data_editor(
+        st.session_state.tab6_working_sched_df,
+        num_rows="dynamic",
+        use_container_width=True,
+        key="tab6_sched_editor",
+    )
+    st.session_state.tab6_working_sched_df = edited_sched_df
+
+    if not edited_sched_df.empty:
+        tmpl_buf = io.BytesIO()
+        with pd.ExcelWriter(tmpl_buf, engine="openpyxl") as writer:
+            edited_sched_df.to_excel(writer, index=False, sheet_name="Exam_Schedule")
+        st.download_button(
+            "📥 حفظ نسخة من جدول الامتحانات المعدّل (.xlsx)",
+            data=tmpl_buf.getvalue(),
+            file_name="Exam_Schedule_Reviewed.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            key="tab6_save_sched_xl",
+        )
 
     advisor_filter_options = ["الكل"]
     if not adv_for_conflict.empty and "Advisor_Name" in adv_for_conflict.columns:
