@@ -607,7 +607,6 @@ def build_sections_multi_pdf_bytes(sections_list: list, report_type: str, includ
           </table>
           <div class="sig-footer">
             <div class="sig-right">توقيع عضو هيئة التدريس / الهيئة المعاونة</div>
-            <div class="sig-left">يعتمد ، رئيس القسم</div>
           </div>
         </div>
         """)
@@ -649,8 +648,7 @@ def build_sections_multi_pdf_bytes(sections_list: list, report_type: str, includ
     display: table; width: 100%; margin-top: 18px;
     font-family: 'Noto Kufi Arabic', 'Noto Sans Arabic', sans-serif; font-weight: bold; font-size: 10pt;
   }}
-  .sig-right {{ display: table-cell; text-align: center; width: 50%; }}
-  .sig-left {{ display: table-cell; text-align: center; width: 50%; }}
+  .sig-right {{ display: table-cell; text-align: right; width: 100%; }}
 </style>
 </head>
 <body>
