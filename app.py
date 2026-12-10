@@ -730,6 +730,163 @@ def build_sections_multi_pdf_bytes(sections_list: list, report_type: str, includ
     return HTML(string=full_html, base_url=base_dir).write_pdf()
 
 
+def build_advisor_conflicts_pdf_bytes(
+    event_title: str,
+    sess_df: pd.DataFrame,
+    day_df: pd.DataFrame,
+    selected_advisor: str = "الكل",
+) -> bytes:
+    """
+    يبني تقرير PDF رسمي بنفس تنسيق الجامعة للكشوفات يوضح تعارضات طلاب الامتحان
+    حسب المرشد الأكاديمي (اسم الطالب، ID، امتحانين في نفس الوقت، 3 امتحانات في نفس اليوم).
+    """
+    base_dir, right_logo_html, left_logo_html = _get_logos_html()
+
+    student_map = {}
+
+    if not sess_df.empty:
+        for _, r in sess_df.iterrows():
+            sid = clean_id(r.get("Student_ID", ""))
+            sname = str(r.get("Student_Name", "")).strip()
+            adv = str(r.get("Academic_Advisor", "غير محدد")).strip() or "غير محدد"
+            key = (adv, sid, sname)
+            student_map.setdefault(key, {"same_time": [], "same_day_3plus": []})
+            slot_txt = f"{r.get('Day', '')} {r.get('Date', '')} ({r.get('Session_Time', '')})".strip()
+            crs_txt = str(r.get("Conflicting_Courses", "")).replace(" | ", "<br>")
+            entry_html = f"<div><strong>{html.escape(slot_txt)}:</strong><br>{crs_txt}</div>"
+            if entry_html not in student_map[key]["same_time"]:
+                student_map[key]["same_time"].append(entry_html)
+
+    if not day_df.empty:
+        for _, r in day_df.iterrows():
+            cnt = int(r.get("Exams_In_Day", 0) or 0)
+            if cnt >= 3:
+                sid = clean_id(r.get("Student_ID", ""))
+                sname = str(r.get("Student_Name", "")).strip()
+                adv = str(r.get("Academic_Advisor", "غير محدد")).strip() or "غير محدد"
+                key = (adv, sid, sname)
+                student_map.setdefault(key, {"same_time": [], "same_day_3plus": []})
+                slot_txt = f"{r.get('Day', '')} {r.get('Date', '')} ({cnt} مواد)".strip()
+                crs_txt = str(r.get("Courses", "")).replace(" | ", "<br>")
+                entry_html = f"<div><strong>{html.escape(slot_txt)}:</strong><br>{crs_txt}</div>"
+                if entry_html not in student_map[key]["same_day_3plus"]:
+                    student_map[key]["same_day_3plus"].append(entry_html)
+
+    grouped_by_adv = {}
+    for (adv, sid, sname), data_d in sorted(student_map.items(), key=lambda x: (x[0][0].lower(), x[0][1])):
+        grouped_by_adv.setdefault(adv, []).append((sid, sname, data_d))
+
+    if not grouped_by_adv:
+        adv_label = selected_advisor if selected_advisor != "الكل" else "جميع المرشدين"
+        grouped_by_adv = {adv_label: []}
+
+    pages_html = []
+    for p_idx, (adv_name, items) in enumerate(grouped_by_adv.items()):
+        if not items:
+            rows_html = """
+            <tr>
+              <td colspan="4" style="padding: 14px; font-weight: bold;">
+                لا توجد تعارضات (امتحانين في نفس الوقت أو 3 امتحانات في نفس اليوم) لهذا المرشد.
+              </td>
+            </tr>
+            """
+        else:
+            rows_html = ""
+            for sid, sname, data_d in items:
+                same_time_cell = "<hr style='border:none;border-top:1px dashed #cbd5e1;margin:6px 0;'>".join(
+                    data_d["same_time"]
+                ) if data_d["same_time"] else "—"
+                day3_cell = "<hr style='border:none;border-top:1px dashed #cbd5e1;margin:6px 0;'>".join(
+                    data_d["same_day_3plus"]
+                ) if data_d["same_day_3plus"] else "—"
+
+                rows_html += f"""
+                <tr>
+                  <td style="text-align: right; font-weight: bold;">{html.escape(sname)}</td>
+                  <td>{html.escape(sid)}</td>
+                  <td style="text-align: left; direction: ltr;">{same_time_cell}</td>
+                  <td style="text-align: left; direction: ltr;">{day3_cell}</td>
+                </tr>
+                """
+
+        page_break_cls = 'style="page-break-before: always;"' if p_idx > 0 else ""
+        pages_html.append(f"""
+        <div class="section-page" {page_break_cls}>
+          <div class="top-header">
+            <div class="top-right">{right_logo_html}</div>
+            <div class="top-center"></div>
+            <div class="top-left">{left_logo_html}</div>
+          </div>
+          <div class="event-title">تعارضات طلاب الامتحان — {html.escape(event_title)}</div>
+          <div class="advisor-banner">المرشد الأكاديمي: {html.escape(adv_name)}</div>
+          <table class="students-table">
+            <thead>
+              <tr>
+                <th style="width: 24%;">اسم الطالب</th>
+                <th style="width: 12%;">ID</th>
+                <th style="width: 36%;">امتحانين في نفس الوقت</th>
+                <th style="width: 28%;">3 امتحانات في نفس اليوم</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows_html}
+            </tbody>
+          </table>
+          <div class="sig-footer">
+            <div class="sig-right">إعداد: كنترول الامتحانات / الإرشاد الأكاديمي</div>
+          </div>
+        </div>
+        """)
+
+    full_html = f"""<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<style>
+  *, *::before, *::after {{ box-sizing: border-box; }}
+  @page {{ size: A4; margin: 12mm 12mm; background-color: #ffffff; }}
+  body {{
+    margin: 0; padding: 0;
+    font-family: 'Noto Sans Arabic', 'Noto Naskh Arabic', Arial, sans-serif;
+    color: #111111; background-color: #ffffff; font-size: 9.5pt; line-height: 1.4;
+  }}
+  .top-header {{ display: table; width: 100%; margin-bottom: 6px; }}
+  .top-right {{ display: table-cell; width: 25%; text-align: right; vertical-align: middle; }}
+  .top-center {{ display: table-cell; width: 35%; text-align: center; vertical-align: middle; }}
+  .top-left {{ display: table-cell; width: 40%; text-align: left; vertical-align: middle; }}
+  .event-title {{
+    text-align: center; font-family: 'Noto Kufi Arabic', 'Noto Sans Arabic', sans-serif;
+    font-size: 13pt; font-weight: bold; margin: 6px 0 6px 0;
+  }}
+  .advisor-banner {{
+    text-align: center; font-family: 'Noto Kufi Arabic', 'Noto Sans Arabic', sans-serif;
+    font-size: 11.5pt; font-weight: bold; color: #1f4e78;
+    border: 1px solid #1a1a1a; background-color: #f3f4f6;
+    padding: 5px 10px; margin-bottom: 10px;
+  }}
+  table.students-table {{ width: 100%; border-collapse: collapse; margin-bottom: 14px; }}
+  table.students-table th, table.students-table td {{
+    border: 1px solid #1a1a1a; padding: 6px 7px; text-align: center; font-size: 9pt; vertical-align: top;
+  }}
+  table.students-table th {{
+    font-family: 'Noto Kufi Arabic', 'Noto Sans Arabic', sans-serif;
+    background-color: #eceff1; font-weight: bold; vertical-align: middle;
+  }}
+  tr {{ page-break-inside: avoid; }}
+  .sig-footer {{
+    display: table; width: 100%; margin-top: 16px;
+    font-family: 'Noto Kufi Arabic', 'Noto Sans Arabic', sans-serif; font-weight: bold; font-size: 9.5pt;
+  }}
+  .sig-right {{ display: table-cell; text-align: right; width: 100%; }}
+</style>
+</head>
+<body>
+{"".join(pages_html)}
+</body>
+</html>"""
+    return HTML(string=full_html, base_url=base_dir).write_pdf()
+
+
 # ---------------- Excel Exam Conflict Helpers ----------------
 
 def _parse_date_for_sort(date_str: str, day_str: str):
@@ -1417,6 +1574,21 @@ with tab6:
             adv_df=adv_for_conflict,
             selected_advisor=selected_adv_filter,
         )
+        st.session_state.conflict_results = {
+            "stud_df": stud_df,
+            "sess_df": sess_df,
+            "day_df": day_df,
+            "twoday_df": twoday_df,
+            "advisor": selected_adv_filter,
+        }
+
+    if "conflict_results" in st.session_state:
+        res_pack = st.session_state.conflict_results
+        stud_df = res_pack["stud_df"]
+        sess_df = res_pack["sess_df"]
+        day_df = res_pack["day_df"]
+        twoday_df = res_pack["twoday_df"]
+        res_adv = res_pack["advisor"]
 
         m1, m2, m3, m4 = st.columns(4)
         m1.metric("إجمالي الطلاب المفحوصين", len(stud_df))
@@ -1436,22 +1608,40 @@ with tab6:
         st.markdown("#### 📋 جدول الطلاب وجدول مواعيدهم الكامل")
         st.dataframe(stud_df, use_container_width=True, hide_index=True)
 
-        if not stud_df.empty:
-            rep_buf = io.BytesIO()
-            with pd.ExcelWriter(rep_buf, engine="openpyxl") as writer:
-                stud_df.to_excel(writer, index=False, sheet_name="Students_Summary")
-                if not sess_df.empty:
-                    sess_df.to_excel(writer, index=False, sheet_name="Same_Session_Conflict")
-                if not day_df.empty:
-                    day_df.to_excel(writer, index=False, sheet_name="Same_Day_Overlaps")
-                if not twoday_df.empty:
-                    twoday_df.to_excel(writer, index=False, sheet_name="Two_Day_Load")
+        safe_adv = re.sub(r"[^\w\-]+", "_", res_adv)
+        dl_c1, dl_c2 = st.columns(2)
 
-            safe_adv = re.sub(r"[^\w\-]+", "_", selected_adv_filter)
-            st.download_button(
-                "📥 تحميل تقرير التعارضات كاملاً (Excel)",
-                data=rep_buf.getvalue(),
-                file_name=f"Exam_Conflict_{safe_adv}.xlsx",
-                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                key="tab6_dl_report",
+        with dl_c1:
+            advisor_pdf_bytes = build_advisor_conflicts_pdf_bytes(
+                event_title=settings["event_name"],
+                sess_df=sess_df,
+                day_df=day_df,
+                selected_advisor=res_adv,
             )
+            st.download_button(
+                "📄 تحميل تقرير المرشدين PDF (فورمات الجامعة)",
+                data=advisor_pdf_bytes,
+                file_name=f"Advisor_Exam_Conflicts_{safe_adv}.pdf",
+                mime="application/pdf",
+                key="tab6_dl_pdf",
+            )
+
+        with dl_c2:
+            if not stud_df.empty:
+                rep_buf = io.BytesIO()
+                with pd.ExcelWriter(rep_buf, engine="openpyxl") as writer:
+                    stud_df.to_excel(writer, index=False, sheet_name="Students_Summary")
+                    if not sess_df.empty:
+                        sess_df.to_excel(writer, index=False, sheet_name="Same_Session_Conflict")
+                    if not day_df.empty:
+                        day_df.to_excel(writer, index=False, sheet_name="Same_Day_Overlaps")
+                    if not twoday_df.empty:
+                        twoday_df.to_excel(writer, index=False, sheet_name="Two_Day_Load")
+
+                st.download_button(
+                    "📥 تحميل تقرير التعارضات كاملاً (Excel)",
+                    data=rep_buf.getvalue(),
+                    file_name=f"Exam_Conflict_{safe_adv}.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    key="tab6_dl_report",
+                )
