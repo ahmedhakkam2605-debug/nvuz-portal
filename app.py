@@ -15,6 +15,16 @@ from weasyprint import HTML
 
 st.set_page_config(page_title="إدارة الكشوفات وجدولة الامتحانات", layout="wide")
 
+
+def get_secret(key: str, default: str = "") -> str:
+    try:
+        if key in st.secrets:
+            return str(st.secrets[key]).strip()
+    except Exception:
+        pass
+    return str(os.environ.get(key, default)).strip()
+
+
 DEFAULT_ACK_NOTE = (
     "تمت مراجعة المقررات المسجلة أعلاه وتوقيع الطلاب بالعلم والموافقة على التسجيل."
 )
@@ -66,8 +76,8 @@ def _pick_col(df: pd.DataFrame, candidates: list, fallback_idx: int = None) -> s
 
 
 def call_sheet_api(action: str, sheet_name: str, rows=None, timeout: int = 60, retries: int = 2) -> dict:
-    url = str(st.secrets["apps_script_url"]).strip()
-    token = str(st.secrets["apps_script_token"]).strip()
+    url = get_secret("apps_script_url")
+    token = get_secret("apps_script_token")
     payload = {"token": token, "action": action, "sheet": sheet_name}
     if rows is not None:
         payload["rows"] = rows
@@ -679,7 +689,7 @@ def uploaded_files_to_images(uploaded_files: list) -> list:
             pdf_doc = pdfium.PdfDocument(io.BytesIO(raw_bytes))
             for p_idx in range(len(pdf_doc)):
                 page = pdf_doc[p_idx]
-                bitmap = page.render(scale=2.0)
+                bitmap = page.render(scale=1.5)
                 pil_img = bitmap.to_pil().convert("RGB")
                 pages.append((f"{fname} [ص {p_idx + 1}]", pil_img))
         else:
@@ -945,7 +955,7 @@ if not st.session_state.authed:
     st.title("تسجيل دخول الإدارة")
     pw = st.text_input("كلمة المرور:", type="password")
     if st.button("دخول", type="primary"):
-        if pw == str(st.secrets["admin_password"]):
+        if pw == get_secret("admin_password"):
             st.session_state.authed = True
             st.rerun()
         else:
