@@ -1,6 +1,7 @@
 libpango-1.0-0
 libpangoft2-1.0-0
 fonts-noto-core
+fonts-arabeyes
 fonts-noto-extra
 tesseract-ocr
 tesseract-ocr-ara
