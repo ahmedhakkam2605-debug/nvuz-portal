@@ -5,9 +5,6 @@ import re
 import time
 import zipfile
 import pandas as pd
-from PIL import Image
-import pypdfium2 as pdfium
-import pytesseract
 import requests
 from requests.exceptions import ReadTimeout, RequestException
 import streamlit as st
@@ -287,6 +284,48 @@ def parse_advisors_bytes(file_bytes: bytes, file_name: str) -> pd.DataFrame:
 @st.cache_data(show_spinner=False)
 def parse_registration_bytes(file_bytes: bytes, file_name: str) -> pd.DataFrame:
     return parse_registration_excel(io.BytesIO(file_bytes))
+
+
+@st.cache_data(show_spinner=False)
+def parse_schedule_excel_bytes(file_bytes: bytes, file_name: str) -> pd.DataFrame:
+    """يقرأ ملف جدول الامتحانات من الإكسيل (يفضل شيت Exam_Schedule ويتجاهل شيت Guide)."""
+    bio = io.BytesIO(file_bytes)
+    xls = pd.ExcelFile(bio)
+    target_sheets = []
+    if "Exam_Schedule" in xls.sheet_names:
+        target_sheets = ["Exam_Schedule"]
+    else:
+        for sh in xls.sheet_names:
+            if sh.strip().lower() != "guide":
+                target_sheets.append(sh)
+        if not target_sheets and xls.sheet_names:
+            target_sheets = [xls.sheet_names[0]]
+
+    frames = []
+    for sh in target_sheets:
+        df_sh = pd.read_excel(io.BytesIO(file_bytes), sheet_name=sh).fillna("")
+        if df_sh.empty:
+            continue
+        day_c = _pick_col(df_sh, ["Day", "day", "Weekday"], 0)
+        date_c = _pick_col(df_sh, ["Date", "date"], 1)
+        sess_c = _pick_col(df_sh, ["Session_Time", "Session", "Time", "Period"], 2)
+        crs_c = _pick_col(df_sh, ["Course", "course", "Subject"], 3)
+        notes_c = _pick_col(df_sh, ["Notes", "Note", "Remarks"], 4)
+
+        norm_df = pd.DataFrame({
+            "Day": df_sh[day_c].astype(str).str.strip() if day_c else "",
+            "Date": df_sh[date_c].astype(str).str.strip() if date_c else "",
+            "Session_Time": df_sh[sess_c].astype(str).str.strip() if sess_c else "",
+            "Course": df_sh[crs_c].astype(str).str.strip() if crs_c else "",
+            "Notes": df_sh[notes_c].astype(str).str.strip() if notes_c else "",
+            "Source": f"{file_name} [{sh}]",
+        })
+        norm_df = norm_df[norm_df["Course"] != ""].copy()
+        frames.append(norm_df)
+
+    if not frames:
+        return pd.DataFrame(columns=["Day", "Date", "Session_Time", "Course", "Notes", "Source"])
+    return pd.concat(frames, ignore_index=True).fillna("")
 
 
 def _get_logos_html():
@@ -691,91 +730,7 @@ def build_sections_multi_pdf_bytes(sections_list: list, report_type: str, includ
     return HTML(string=full_html, base_url=base_dir).write_pdf()
 
 
-# ---------------- OCR & Exam Conflict Helpers ----------------
-
-def uploaded_files_to_images(uploaded_files: list) -> list:
-    """يحول أي عدد من ملفات JPG/PNG/PDF إلى قائمة (اسم_المصدر, PIL.Image) بدقة مناسبة وخفيفة."""
-    pages = []
-    for up in uploaded_files:
-        fname = up.name
-        raw_bytes = up.getvalue()
-        if fname.lower().endswith(".pdf"):
-            pdf_doc = pdfium.PdfDocument(io.BytesIO(raw_bytes))
-            for p_idx in range(len(pdf_doc)):
-                page = pdf_doc[p_idx]
-                bitmap = page.render(scale=1.3)
-                pil_img = bitmap.to_pil().convert("RGB")
-                pages.append((f"{fname} [ص {p_idx + 1}]", pil_img))
-        else:
-            img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
-            if max(img.size) > 2200:
-                img.thumbnail((2200, 2200))
-            pages.append((fname, img))
-    return pages
-
-
-def extract_schedule_rows_from_images(page_items: list) -> pd.DataFrame:
-    """يستخرج مبدئياً (اليوم، التاريخ، الفترة/التوقيت، المادة/الكود) عبر OCR مرة واحدة ليراجعها المستخدم."""
-    days_keywords = ["Saturday", "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday"]
-    rows = []
-    seen_keys = set()
-
-    for src_label, img in page_items:
-        try:
-            txt = pytesseract.image_to_string(img, lang="eng+ara")
-        except Exception:
-            try:
-                txt = pytesseract.image_to_string(img)
-            except Exception as e:
-                rows.append({
-                    "Source": src_label,
-                    "Day": "",
-                    "Date": "",
-                    "Session_Time": "",
-                    "Course": "",
-                    "Raw_OCR_Note": f"OCR Error: {e}",
-                })
-                continue
-
-        current_day = ""
-        current_date = ""
-        current_session = ""
-
-        for line in [ln.strip() for ln in txt.splitlines() if ln.strip()]:
-            for dk in days_keywords:
-                if re.search(rf"\b{dk}\b", line, flags=re.IGNORECASE):
-                    current_day = dk
-                    break
-
-            dm = re.search(r"\b(\d{1,2}/\d{1,2}/\d{2,4})\b", line)
-            if dm:
-                current_date = dm.group(1)
-
-            tm = re.search(r"(\d{1,2}:\d{2}\s*[-–]\s*\d{1,2}:\d{2})", line)
-            if tm:
-                current_session = tm.group(1)
-            elif re.search(r"\b(first|second)\s*session\b", line, flags=re.IGNORECASE):
-                current_session = re.search(r"\b(first|second)\s*session\b", line, flags=re.IGNORECASE).group(0).title()
-
-            cm = re.search(r"\(([A-Za-z]{2,6}\s*\d{2,4}[A-Za-z]?)\)", line)
-            if cm or len(line) >= 12:
-                dedup_k = (current_day.lower(), current_date, current_session.lower(), line.lower())
-                if dedup_k in seen_keys:
-                    continue
-                seen_keys.add(dedup_k)
-                rows.append({
-                    "Source": src_label,
-                    "Day": current_day,
-                    "Date": current_date,
-                    "Session_Time": current_session,
-                    "Course": line,
-                    "Raw_OCR_Note": "",
-                })
-
-    if not rows:
-        return pd.DataFrame(columns=["Source", "Day", "Date", "Session_Time", "Course", "Raw_OCR_Note"])
-    return pd.DataFrame(rows)
-
+# ---------------- Excel Exam Conflict Helpers ----------------
 
 def _parse_date_for_sort(date_str: str, day_str: str):
     day_order = {
@@ -1383,15 +1338,14 @@ with tab5:
                 )
 
 with tab6:
-    st.subheader("تحليل تعارضات وضغط الامتحانات (Exam Conflict & Advisor Filter)")
+    st.subheader("تحليل تعارضات وضغط الامتحانات من ملف Excel (Exam Conflict & Advisor Filter)")
 
     u_col1, u_col2, u_col3 = st.columns(3)
     with u_col1:
-        conflict_sched_files = st.file_uploader(
-            "1) ارفع جداول الامتحانات (JPG / PNG / PDF — عدد غير محدود)",
-            type=["jpg", "jpeg", "png", "pdf", "xlsx", "xls"],
-            accept_multiple_files=True,
-            key="tab6_sched_files",
+        conflict_sched_file = st.file_uploader(
+            "1) ارفع ملف جدول الامتحانات (.xlsx / .xls)",
+            type=["xlsx", "xls"],
+            key="tab6_sched_file",
         )
     with u_col2:
         conflict_reg_file = st.file_uploader(
@@ -1406,38 +1360,14 @@ with tab6:
             key="tab6_adv_file",
         )
 
-    if "exam_schedule_editor_df" not in st.session_state:
-        st.session_state.exam_schedule_editor_df = pd.DataFrame(
-            columns=["Source", "Day", "Date", "Session_Time", "Course", "Raw_OCR_Note"]
-        )
+    if conflict_sched_file is not None:
+        sched_df = parse_schedule_excel_bytes(conflict_sched_file.getvalue(), conflict_sched_file.name)
+    else:
+        sched_df = pd.DataFrame(columns=["Day", "Date", "Session_Time", "Course", "Notes", "Source"])
 
-    if conflict_sched_files:
-        excel_or_imgs = []
-        media_files = []
-        for f in conflict_sched_files:
-            if f.name.lower().endswith((".xlsx", ".xls")):
-                excel_or_imgs.append(f)
-            else:
-                media_files.append(f)
-
-        if st.button("🔍 تشغيل OCR وقراءة الجداول المرفوعة", type="primary", key="tab6_run_ocr"):
-            collected_dfs = []
-            if media_files:
-                with st.spinner("جاري تحويل ملفات PDF/JPG وتشغيل OCR..."):
-                    pages = uploaded_files_to_images(media_files)
-                    collected_dfs.append(extract_schedule_rows_from_images(pages))
-            for ef in excel_or_imgs:
-                xls_tmp = pd.ExcelFile(ef)
-                for sh in xls_tmp.sheet_names:
-                    tmp_df = pd.read_excel(ef, sheet_name=sh)
-                    tmp_df["Source"] = f"{ef.name} [{sh}]"
-                    collected_dfs.append(tmp_df)
-            if collected_dfs:
-                st.session_state.exam_schedule_editor_df = pd.concat(collected_dfs, ignore_index=True).fillna("")
-
-    st.markdown("### 📝 جدول مواعيد الامتحانات (قابل للتعديل والمراجعة قبل الحساب)")
+    st.markdown("### 📝 جدول مواعيد الامتحانات المرفوع من الإكسيل (يمكنك التعديل المباشر)")
     edited_sched_df = st.data_editor(
-        st.session_state.exam_schedule_editor_df,
+        sched_df,
         num_rows="dynamic",
         use_container_width=True,
         key="tab6_sched_editor",
@@ -1448,7 +1378,7 @@ with tab6:
         with pd.ExcelWriter(tmpl_buf, engine="openpyxl") as writer:
             edited_sched_df.to_excel(writer, index=False, sheet_name="Exam_Schedule")
         st.download_button(
-            "📥 حفظ جدول الامتحانات المعدّل كـ Excel",
+            "📥 حفظ نسخة من جدول الامتحانات المعدّل (.xlsx)",
             data=tmpl_buf.getvalue(),
             file_name="Exam_Schedule_Reviewed.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
