@@ -5,12 +5,15 @@ import re
 import time
 import zipfile
 import pandas as pd
+from PIL import Image
+import pypdfium2 as pdfium
+import pytesseract
 import requests
 from requests.exceptions import ReadTimeout, RequestException
 import streamlit as st
 from weasyprint import HTML
 
-st.set_page_config(page_title="إدارة الكشوفات", layout="wide")
+st.set_page_config(page_title="إدارة الكشوفات وجدولة الامتحانات", layout="wide")
 
 DEFAULT_ACK_NOTE = (
     "تمت مراجعة المقررات المسجلة أعلاه وتوقيع الطلاب بالعلم والموافقة على التسجيل."
@@ -28,6 +31,20 @@ def normalize_name(name: str) -> str:
     if name is None or pd.isna(name):
         return ""
     return " ".join(str(name).lower().split())
+
+
+def normalize_course_key(text: str) -> str:
+    """يستخرج ويطبع كود المادة أو اسمها للمطابقة المرنة بين الجداول."""
+    if text is None or pd.isna(text):
+        return ""
+    s = str(text).strip()
+    m = re.search(r"\(([A-Za-z]{2,6}\s*\d{2,4}[A-Za-z]?)\)", s)
+    if m:
+        code_only = re.sub(r"\s+", "", m.group(1).upper())
+        return code_only
+    if "|" in s:
+        s = s.split("|", 1)[0].strip()
+    return re.sub(r"\s+", "", s.upper())
 
 
 def split_course_code_name(course_full: str):
@@ -128,10 +145,6 @@ def save_settings(settings_dict: dict):
 
 
 def split_cell_names(raw_text: str, reference_advisors: list = None) -> list:
-    """
-    يفصل الأسماء المتعددة داخل الخلية الواحدة (' - ') ويطابقها مع قائمة
-    المرشدين الأكاديميين المعتمدة لتجنب التداخل بين الأسماء.
-    """
     if not raw_text or pd.isna(raw_text):
         return []
     parts = [" ".join(p.strip().split()) for p in str(raw_text).split(" - ") if p.strip()]
@@ -518,10 +531,6 @@ def build_course_pdf_bytes(
 
 
 def build_sections_multi_pdf_bytes(sections_list: list, report_type: str, include_date: bool = True) -> bytes:
-    """
-    يولّد ملف PDF واحد مدمج (كل سكشن / SubGroup في صفحة مستقلة) بدون أي روابط.
-    sections_list: list of dicts with keys: course, section, instructors, df
-    """
     base_dir, right_logo_html, left_logo_html = _get_logos_html()
 
     if report_type == "Logbook Delivery":
@@ -658,6 +667,283 @@ def build_sections_multi_pdf_bytes(sections_list: list, report_type: str, includ
     return HTML(string=full_html, base_url=base_dir).write_pdf()
 
 
+# ---------------- OCR & Exam Conflict Helpers ----------------
+
+def uploaded_files_to_images(uploaded_files: list) -> list:
+    """يحول أي عدد من ملفات JPG/PNG/PDF إلى قائمة (اسم_المصدر, PIL.Image)."""
+    pages = []
+    for up in uploaded_files:
+        fname = up.name
+        raw_bytes = up.getvalue()
+        if fname.lower().endswith(".pdf"):
+            pdf_doc = pdfium.PdfDocument(io.BytesIO(raw_bytes))
+            for p_idx in range(len(pdf_doc)):
+                page = pdf_doc[p_idx]
+                bitmap = page.render(scale=2.0)
+                pil_img = bitmap.to_pil().convert("RGB")
+                pages.append((f"{fname} [ص {p_idx + 1}]", pil_img))
+        else:
+            img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
+            pages.append((fname, img))
+    return pages
+
+
+def extract_schedule_rows_from_images(page_items: list) -> pd.DataFrame:
+    """يستخرج مبدئياً (اليوم، التاريخ، الفترة/التوقيت، المادة/الكود) عبر OCR ليراجعها المستخدم."""
+    days_keywords = ["Saturday", "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday"]
+    rows = []
+
+    for src_label, img in page_items:
+        try:
+            txt = pytesseract.image_to_string(img, lang="eng+ara")
+        except Exception:
+            try:
+                txt = pytesseract.image_to_string(img)
+            except Exception as e:
+                rows.append({
+                    "Source": src_label,
+                    "Day": "",
+                    "Date": "",
+                    "Session_Time": "",
+                    "Course": "",
+                    "Raw_OCR_Note": f"OCR Error: {e}",
+                })
+                continue
+
+        current_day = ""
+        current_date = ""
+        current_session = ""
+
+        for line in [ln.strip() for ln in txt.splitlines() if ln.strip()]:
+            for dk in days_keywords:
+                if re.search(rf"\b{dk}\b", line, flags=re.IGNORECASE):
+                    current_day = dk
+                    break
+
+            dm = re.search(r"\b(\d{1,2}/\d{1,2}/\d{2,4})\b", line)
+            if dm:
+                current_date = dm.group(1)
+
+            tm = re.search(r"(\d{1,2}:\d{2}\s*[-–]\s*\d{1,2}:\d{2})", line)
+            if tm:
+                current_session = tm.group(1)
+            elif re.search(r"\b(first|second)\s*session\b", line, flags=re.IGNORECASE):
+                current_session = re.search(r"\b(first|second)\s*session\b", line, flags=re.IGNORECASE).group(0).title()
+
+            cm = re.search(r"\(([A-Za-z]{2,6}\s*\d{2,4}[A-Za-z]?)\)", line)
+            if cm or len(line) > 8:
+                rows.append({
+                    "Source": src_label,
+                    "Day": current_day,
+                    "Date": current_date,
+                    "Session_Time": current_session,
+                    "Course": line,
+                    "Raw_OCR_Note": "",
+                })
+
+    if not rows:
+        return pd.DataFrame(columns=["Source", "Day", "Date", "Session_Time", "Course", "Raw_OCR_Note"])
+    return pd.DataFrame(rows)
+
+
+def _parse_date_for_sort(date_str: str, day_str: str):
+    day_order = {
+        "saturday": 0, "sunday": 1, "monday": 2, "tuesday": 3,
+        "wednesday": 4, "thursday": 5, "friday": 6,
+    }
+    s = str(date_str or "").strip()
+    for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%m/%d/%Y", "%d-%m-%Y"):
+        try:
+            dt = pd.to_datetime(s, format=fmt)
+            return (0, dt.to_timestamp(), day_order.get(str(day_str).strip().lower(), 99))
+        except Exception:
+            pass
+    return (1, pd.Timestamp.max, day_order.get(str(day_str).strip().lower(), 99))
+
+
+def analyze_exam_conflicts(
+    schedule_df: pd.DataFrame,
+    reg_df: pd.DataFrame,
+    adv_df: pd.DataFrame,
+    selected_advisor: str = "الكل",
+) -> tuple:
+    """
+    يربط مواعيد الامتحانات بمسجلي المواد والمرشدين ويحسب:
+    1) Same Session / Time Overlap (تعارض في نفس اليوم ونفس السيشن/التوقيت)
+    2) Same Day Overlap (أكثر من امتحان في نفس اليوم)
+    3) Consecutive / 2-Day Exams (امتحانات في يومين متتاليين أو ضغط خلال يومين)
+    """
+    if schedule_df.empty or reg_df.empty:
+        return pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
+
+    sch = schedule_df.copy()
+    sch["Course"] = sch["Course"].fillna("").astype(str).str.strip()
+    sch = sch[sch["Course"] != ""].copy()
+    sch["Day"] = sch["Day"].fillna("").astype(str).str.strip()
+    sch["Date"] = sch["Date"].fillna("").astype(str).str.strip()
+    sch["Session_Time"] = sch["Session_Time"].fillna("").astype(str).str.strip()
+    sch["Course_Key"] = sch["Course"].apply(normalize_course_key)
+
+    # بناء خريطة Course_Key -> قائمة المواعيد
+    course_slots = {}
+    for _, r in sch.iterrows():
+        ck = r["Course_Key"]
+        if not ck:
+            continue
+        course_slots.setdefault(ck, []).append({
+            "course_label": r["Course"],
+            "day": r["Day"],
+            "date": r["Date"],
+            "session": r["Session_Time"],
+            "sort_key": _parse_date_for_sort(r["Date"], r["Day"]),
+        })
+
+    # ربط الطلاب بالمواد
+    reg_work = reg_df.copy()
+    code_col = _pick_col(reg_work, ["Code", "Student_ID", "ID"])
+    name_col = _pick_col(reg_work, ["Student Name", "Student_Name", "Name"])
+    crs_col = _pick_col(reg_work, ["Course", "course"])
+
+    reg_work["_sid"] = reg_work[code_col].apply(clean_id) if code_col else ""
+    reg_work["_sname"] = reg_work[name_col].fillna("").astype(str).str.strip() if name_col else ""
+    reg_work["_course"] = reg_work[crs_col].fillna("").astype(str).str.strip() if crs_col else ""
+    reg_work["_ckey"] = reg_work["_course"].apply(normalize_course_key)
+
+    # خريطة الطالب -> المرشد الأكاديمي
+    student_to_advisor = {}
+    if not adv_df.empty:
+        a_id_col = _pick_col(adv_df, ["Student_ID", "Code", "ID"])
+        a_adv_col = _pick_col(adv_df, ["Advisor_Name", "Academic Guide", "Advisor"])
+        if a_id_col and a_adv_col:
+            for _, ar in adv_df.iterrows():
+                sid_k = clean_id(ar[a_id_col])
+                adv_v = str(ar[a_adv_col]).strip()
+                if sid_k and adv_v:
+                    student_to_advisor[sid_k] = adv_v
+
+    reg_work["_advisor"] = reg_work["_sid"].map(student_to_advisor).fillna("غير محدد")
+
+    if selected_advisor != "الكل":
+        reg_work = reg_work[reg_work["_advisor"] == selected_advisor].copy()
+
+    student_records = []
+    same_session_rows = []
+    same_day_rows = []
+    two_day_rows = []
+
+    for (sid, sname, adv_name), sdf in reg_work.groupby(["_sid", "_sname", "_advisor"], sort=False):
+        if not sid:
+            continue
+        exams = []
+        for _, er in sdf.drop_duplicates(subset=["_ckey"]).iterrows():
+            ck = er["_ckey"]
+            matched_slots = course_slots.get(ck, [])
+            if matched_slots:
+                for sl in matched_slots:
+                    exams.append({
+                        "course": er["_course"] or sl["course_label"],
+                        "day": sl["day"],
+                        "date": sl["date"],
+                        "session": sl["session"],
+                        "sort_key": sl["sort_key"],
+                    })
+            else:
+                exams.append({
+                    "course": er["_course"],
+                    "day": "",
+                    "date": "",
+                    "session": "غير مجدول",
+                    "sort_key": (9, pd.Timestamp.max, 99),
+                })
+
+        exams.sort(key=lambda x: (x["sort_key"][0], x["sort_key"][1], x["sort_key"][2], x["session"]))
+
+        # 1) Same Session / Time overlap
+        by_day_session = {}
+        for ex in exams:
+            key = (ex["date"].lower() or ex["day"].lower(), ex["session"].lower())
+            if key[0] or key[1]:
+                by_day_session.setdefault(key, []).append(ex)
+
+        sess_conflicts = [grp for grp in by_day_session.values() if len(grp) > 1]
+        for grp in sess_conflicts:
+            same_session_rows.append({
+                "Student_ID": sid,
+                "Student_Name": sname,
+                "Academic_Advisor": adv_name,
+                "Day": grp[0]["day"],
+                "Date": grp[0]["date"],
+                "Session_Time": grp[0]["session"],
+                "Exams_Count": len(grp),
+                "Conflicting_Courses": " | ".join(x["course"] for x in grp),
+            })
+
+        # 2) Same Day overlap (> 1 exam in 1 day)
+        by_day = {}
+        for ex in exams:
+            dkey = ex["date"].lower() or ex["day"].lower()
+            if dkey:
+                by_day.setdefault(dkey, []).append(ex)
+
+        day_overlaps = [grp for grp in by_day.values() if len(grp) > 1]
+        for grp in day_overlaps:
+            same_day_rows.append({
+                "Student_ID": sid,
+                "Student_Name": sname,
+                "Academic_Advisor": adv_name,
+                "Day": grp[0]["day"],
+                "Date": grp[0]["date"],
+                "Exams_In_Day": len(grp),
+                "Sessions": " | ".join(x["session"] for x in grp),
+                "Courses": " | ".join(x["course"] for x in grp),
+            })
+
+        # 3) Consecutive / 2-Day Exams
+        dated_days = sorted(
+            [(ex["sort_key"][1], ex["sort_key"][2], ex["day"], ex["date"], ex["course"], ex["session"])
+             for ex in exams if ex["sort_key"][1] != pd.Timestamp.max],
+            key=lambda x: (x[0], x[1])
+        )
+        for i in range(len(dated_days)):
+            for j in range(i + 1, len(dated_days)):
+                diff_days = abs((dated_days[j][0] - dated_days[i][0]).days)
+                if 1 <= diff_days <= 2:
+                    two_day_rows.append({
+                        "Student_ID": sid,
+                        "Student_Name": sname,
+                        "Academic_Advisor": adv_name,
+                        "Day_1": f"{dated_days[i][2]} ({dated_days[i][3]})",
+                        "Course_1": f"{dated_days[i][4]} [{dated_days[i][5]}]",
+                        "Day_2": f"{dated_days[j][2]} ({dated_days[j][3]})",
+                        "Course_2": f"{dated_days[j][4]} [{dated_days[j][5]}]",
+                        "Gap_Days": diff_days,
+                    })
+
+        student_records.append({
+            "Student_ID": sid,
+            "Student_Name": sname,
+            "Academic_Advisor": adv_name,
+            "Total_Exams": len(exams),
+            "Same_Session_Conflicts": len(sess_conflicts),
+            "Same_Day_Overlaps": len(day_overlaps),
+            "Two_Day_Window_Hits": sum(
+                1 for x in two_day_rows if x["Student_ID"] == sid
+            ),
+            "Schedule_Details": " ; ".join(
+                f"{e['day']} {e['date']} ({e['session']}): {e['course']}" for e in exams
+            ),
+        })
+
+    return (
+        pd.DataFrame(student_records),
+        pd.DataFrame(same_session_rows),
+        pd.DataFrame(same_day_rows),
+        pd.DataFrame(two_day_rows),
+    )
+
+
+# ---------------- Auth & Header ----------------
+
 if "authed" not in st.session_state:
     st.session_state.authed = False
 
@@ -685,12 +971,13 @@ with top_b2:
         _cached_get_all.clear()
         st.rerun()
 
-tab1, tab2, tab3, tab4, tab5 = st.tabs([
+tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
     "⚙️ الإعدادات والتقديم",
     "📤 رفع الإكسيل",
     "📊 متابعة المرشدين",
     "🖨️ تصدير PDF و Excel",
     "📋 كشوف السكاشن والـ Subgroups",
+    "🗓️ Exam Conflict",
 ])
 
 with tab1:
@@ -1060,3 +1347,147 @@ with tab5:
                     mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                     key="tab5_dl_excel",
                 )
+
+with tab6:
+    st.subheader("تحليل تعارضات وضغط الامتحانات (Exam Conflict & Advisor Filter)")
+
+    u_col1, u_col2, u_col3 = st.columns(3)
+    with u_col1:
+        conflict_sched_files = st.file_uploader(
+            "1) ارفع جداول الامتحانات (JPG / PNG / PDF — عدد غير محدود)",
+            type=["jpg", "jpeg", "png", "pdf", "xlsx", "xls"],
+            accept_multiple_files=True,
+            key="tab6_sched_files",
+        )
+    with u_col2:
+        conflict_reg_file = st.file_uploader(
+            "2) ملف Course Registration (.xls / .xlsx) — اختياري لو مرفوع مسبقاً",
+            type=["xls", "xlsx"],
+            key="tab6_reg_file",
+        )
+    with u_col3:
+        conflict_adv_file = st.file_uploader(
+            "3) ملف Academic Advisors (.xls / .xlsx) — اختياري لو مرفوع مسبقاً",
+            type=["xls", "xlsx"],
+            key="tab6_adv_file",
+        )
+
+    if "exam_schedule_editor_df" not in st.session_state:
+        st.session_state.exam_schedule_editor_df = pd.DataFrame(
+            columns=["Source", "Day", "Date", "Session_Time", "Course", "Raw_OCR_Note"]
+        )
+
+    if conflict_sched_files:
+        excel_or_imgs = []
+        media_files = []
+        for f in conflict_sched_files:
+            if f.name.lower().endswith((".xlsx", ".xls")):
+                excel_or_imgs.append(f)
+            else:
+                media_files.append(f)
+
+        if st.button("🔍 تشغيل OCR وقراءة الجداول المرفوعة", type="primary", key="tab6_run_ocr"):
+            collected_dfs = []
+            if media_files:
+                with st.spinner("جاري تحويل ملفات PDF/JPG وتشغيل OCR..."):
+                    pages = uploaded_files_to_images(media_files)
+                    collected_dfs.append(extract_schedule_rows_from_images(pages))
+            for ef in excel_or_imgs:
+                xls_tmp = pd.ExcelFile(ef)
+                for sh in xls_tmp.sheet_names:
+                    tmp_df = pd.read_excel(ef, sheet_name=sh)
+                    tmp_df["Source"] = f"{ef.name} [{sh}]"
+                    collected_dfs.append(tmp_df)
+            if collected_dfs:
+                st.session_state.exam_schedule_editor_df = pd.concat(collected_dfs, ignore_index=True).fillna("")
+
+    st.markdown("### 📝 جدول مواعيد الامتحانات (قابل للتعديل والمراجعة قبل الحساب)")
+    edited_sched_df = st.data_editor(
+        st.session_state.exam_schedule_editor_df,
+        num_rows="dynamic",
+        use_container_width=True,
+        key="tab6_sched_editor",
+    )
+
+    if not edited_sched_df.empty:
+        tmpl_buf = io.BytesIO()
+        with pd.ExcelWriter(tmpl_buf, engine="openpyxl") as writer:
+            edited_sched_df.to_excel(writer, index=False, sheet_name="Exam_Schedule")
+        st.download_button(
+            "📥 حفظ جدول الامتحانات المعدّل كـ Excel",
+            data=tmpl_buf.getvalue(),
+            file_name="Exam_Schedule_Reviewed.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            key="tab6_save_sched_xl",
+        )
+
+    reg_for_conflict = (
+        parse_registration_excel(conflict_reg_file)
+        if conflict_reg_file is not None
+        else load_df("Registrations_Data")
+    )
+    adv_for_conflict = (
+        parse_advisors_excel(conflict_adv_file)
+        if conflict_adv_file is not None
+        else load_df("Advisors_Data")
+    )
+
+    advisor_filter_options = ["الكل"]
+    if not adv_for_conflict.empty and "Advisor_Name" in adv_for_conflict.columns:
+        advs = sorted(
+            {str(x).strip() for x in adv_for_conflict["Advisor_Name"].dropna() if str(x).strip()},
+            key=lambda s: s.lower(),
+        )
+        advisor_filter_options.extend(advs)
+
+    selected_adv_filter = st.selectbox(
+        "فلترة حسب Academic Advisor:",
+        options=advisor_filter_options,
+        key="tab6_adv_filter",
+    )
+
+    if st.button("⚡ حساب التعارضات والضغط (Same Session / Same Day / 2-Day Window)", type="primary", key="tab6_calc"):
+        stud_df, sess_df, day_df, twoday_df = analyze_exam_conflicts(
+            schedule_df=edited_sched_df,
+            reg_df=reg_for_conflict,
+            adv_df=adv_for_conflict,
+            selected_advisor=selected_adv_filter,
+        )
+
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("إجمالي الطلاب المفحوصين", len(stud_df))
+        m2.metric("تعارض نفس الـ Session", len(sess_df))
+        m3.metric("أكثر من امتحان في نفس اليوم", len(day_df))
+        m4.metric("امتحانات في يومين متتاليين / نافذة يومين", len(twoday_df))
+
+        st.markdown("#### 🔴 تعارض في نفس الـ Session / التوقيت")
+        st.dataframe(sess_df if not sess_df.empty else pd.DataFrame([{"النتيجة": "لا يوجد تعارض في نفس السيشن"}]), use_container_width=True, hide_index=True)
+
+        st.markdown("#### 🟠 أكثر من امتحان في نفس اليوم (Same Day)")
+        st.dataframe(day_df if not day_df.empty else pd.DataFrame([{"النتيجة": "لا يوجد طالب لديه أكثر من امتحان في يوم واحد"}]), use_container_width=True, hide_index=True)
+
+        st.markdown("#### 🟡 امتحانات في يومين متتاليين أو خلال يومين (Two-Day Load)")
+        st.dataframe(twoday_df if not twoday_df.empty else pd.DataFrame([{"النتيجة": "لا يوجد ضغط في يومين متتاليين"}]), use_container_width=True, hide_index=True)
+
+        st.markdown("#### 📋 جدول الطلاب وجدول مواعيدهم الكامل")
+        st.dataframe(stud_df, use_container_width=True, hide_index=True)
+
+        if not stud_df.empty:
+            rep_buf = io.BytesIO()
+            with pd.ExcelWriter(rep_buf, engine="openpyxl") as writer:
+                stud_df.to_excel(writer, index=False, sheet_name="Students_Summary")
+                if not sess_df.empty:
+                    sess_df.to_excel(writer, index=False, sheet_name="Same_Session_Conflict")
+                if not day_df.empty:
+                    day_df.to_excel(writer, index=False, sheet_name="Same_Day_Overlaps")
+                if not twoday_df.empty:
+                    twoday_df.to_excel(writer, index=False, sheet_name="Two_Day_Load")
+
+            safe_adv = re.sub(r"[^\w\-]+", "_", selected_adv_filter)
+            st.download_button(
+                "📥 تحميل تقرير التعارضات كاملاً (Excel)",
+                data=rep_buf.getvalue(),
+                file_name=f"Exam_Conflict_{safe_adv}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                key="tab6_dl_report",
+            )
