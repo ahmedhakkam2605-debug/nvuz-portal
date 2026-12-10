@@ -75,7 +75,7 @@ def _pick_col(df: pd.DataFrame, candidates: list, fallback_idx: int = None) -> s
     return ""
 
 
-def call_sheet_api(action: str, sheet_name: str, rows=None, timeout: int = 60, retries: int = 2) -> dict:
+def call_sheet_api(action: str, sheet_name: str, rows=None, timeout: int = 35, retries: int = 1) -> dict:
     url = get_secret("apps_script_url")
     token = get_secret("apps_script_token")
     payload = {"token": token, "action": action, "sheet": sheet_name}
@@ -93,10 +93,10 @@ def call_sheet_api(action: str, sheet_name: str, rows=None, timeout: int = 60, r
             return data
         except ReadTimeout:
             if attempt < retries:
-                time.sleep(1.5 * (attempt + 1))
+                time.sleep(1.0)
                 continue
             st.warning(
-                f"انتهت مهلة الانتظار أثناء الاتصال بـ ({sheet_name}) لأن استجابة Google Apps Script استغرقت وقتاً طويلاً. اضغط على زر التحديث أو أعد المحاولة بعد لحظات."
+                f"استجابة Google Apps Script تأخرت لـ ({sheet_name}). اضغط (🔄 تحديث البيانات) أو جرّب مرة أخرى بعد قليل."
             )
             st.stop()
         except RequestException as e:
@@ -104,9 +104,9 @@ def call_sheet_api(action: str, sheet_name: str, rows=None, timeout: int = 60, r
             st.stop()
 
 
-@st.cache_data(ttl=60, show_spinner=False)
+@st.cache_data(ttl=300, show_spinner=False)
 def _cached_get_all(sheet_name: str) -> list:
-    res = call_sheet_api("get_all", sheet_name, timeout=60, retries=2)
+    res = call_sheet_api("get_all", sheet_name, timeout=35, retries=1)
     return res.get("records", [])
 
 
@@ -124,7 +124,7 @@ def replace_sheet(sheet_name: str, rows: list):
             )
             for cell in r
         ])
-    call_sheet_api("replace_all", sheet_name, rows=clean_rows, timeout=90, retries=1)
+    call_sheet_api("replace_all", sheet_name, rows=clean_rows, timeout=75, retries=1)
     _cached_get_all.clear()
 
 
@@ -277,6 +277,16 @@ def parse_registration_excel(uploaded_file) -> pd.DataFrame:
     if not all_records:
         return pd.DataFrame(columns=["Code", "Student Name", "Course", "Section", "Instructors"])
     return pd.concat(all_records, ignore_index=True).drop_duplicates().fillna("")
+
+
+@st.cache_data(show_spinner=False)
+def parse_advisors_bytes(file_bytes: bytes, file_name: str) -> pd.DataFrame:
+    return parse_advisors_excel(io.BytesIO(file_bytes))
+
+
+@st.cache_data(show_spinner=False)
+def parse_registration_bytes(file_bytes: bytes, file_name: str) -> pd.DataFrame:
+    return parse_registration_excel(io.BytesIO(file_bytes))
 
 
 def _get_logos_html():
@@ -680,7 +690,7 @@ def build_sections_multi_pdf_bytes(sections_list: list, report_type: str, includ
 # ---------------- OCR & Exam Conflict Helpers ----------------
 
 def uploaded_files_to_images(uploaded_files: list) -> list:
-    """يحول أي عدد من ملفات JPG/PNG/PDF إلى قائمة (اسم_المصدر, PIL.Image)."""
+    """يحول أي عدد من ملفات JPG/PNG/PDF إلى قائمة (اسم_المصدر, PIL.Image) بدقة مناسبة وخفيفة."""
     pages = []
     for up in uploaded_files:
         fname = up.name
@@ -689,19 +699,22 @@ def uploaded_files_to_images(uploaded_files: list) -> list:
             pdf_doc = pdfium.PdfDocument(io.BytesIO(raw_bytes))
             for p_idx in range(len(pdf_doc)):
                 page = pdf_doc[p_idx]
-                bitmap = page.render(scale=1.5)
+                bitmap = page.render(scale=1.3)
                 pil_img = bitmap.to_pil().convert("RGB")
                 pages.append((f"{fname} [ص {p_idx + 1}]", pil_img))
         else:
             img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
+            if max(img.size) > 2200:
+                img.thumbnail((2200, 2200))
             pages.append((fname, img))
     return pages
 
 
 def extract_schedule_rows_from_images(page_items: list) -> pd.DataFrame:
-    """يستخرج مبدئياً (اليوم، التاريخ، الفترة/التوقيت، المادة/الكود) عبر OCR ليراجعها المستخدم."""
+    """يستخرج مبدئياً (اليوم، التاريخ، الفترة/التوقيت، المادة/الكود) عبر OCR مرة واحدة ليراجعها المستخدم."""
     days_keywords = ["Saturday", "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday"]
     rows = []
+    seen_keys = set()
 
     for src_label, img in page_items:
         try:
@@ -741,7 +754,11 @@ def extract_schedule_rows_from_images(page_items: list) -> pd.DataFrame:
                 current_session = re.search(r"\b(first|second)\s*session\b", line, flags=re.IGNORECASE).group(0).title()
 
             cm = re.search(r"\(([A-Za-z]{2,6}\s*\d{2,4}[A-Za-z]?)\)", line)
-            if cm or len(line) > 8:
+            if cm or len(line) >= 12:
+                dedup_k = (current_day.lower(), current_date, current_session.lower(), line.lower())
+                if dedup_k in seen_keys:
+                    continue
+                seen_keys.add(dedup_k)
                 rows.append({
                     "Source": src_label,
                     "Day": current_day,
@@ -831,668 +848,4 @@ def analyze_exam_conflicts(
     reg_work["_advisor"] = reg_work["_sid"].map(student_to_advisor).fillna("غير محدد")
 
     if selected_advisor != "الكل":
-        reg_work = reg_work[reg_work["_advisor"] == selected_advisor].copy()
-
-    student_records = []
-    same_session_rows = []
-    same_day_rows = []
-    two_day_rows = []
-
-    for (sid, sname, adv_name), sdf in reg_work.groupby(["_sid", "_sname", "_advisor"], sort=False):
-        if not sid:
-            continue
-        exams = []
-        for _, er in sdf.drop_duplicates(subset=["_ckey"]).iterrows():
-            ck = er["_ckey"]
-            matched_slots = course_slots.get(ck, [])
-            if matched_slots:
-                for sl in matched_slots:
-                    exams.append({
-                        "course": er["_course"] or sl["course_label"],
-                        "day": sl["day"],
-                        "date": sl["date"],
-                        "session": sl["session"],
-                        "sort_key": sl["sort_key"],
-                    })
-            else:
-                exams.append({
-                    "course": er["_course"],
-                    "day": "",
-                    "date": "",
-                    "session": "غير مجدول",
-                    "sort_key": (9, pd.Timestamp.max, 99),
-                })
-
-        exams.sort(key=lambda x: (x["sort_key"][0], x["sort_key"][1], x["sort_key"][2], x["session"]))
-
-        by_day_session = {}
-        for ex in exams:
-            key = (ex["date"].lower() or ex["day"].lower(), ex["session"].lower())
-            if key[0] or key[1]:
-                by_day_session.setdefault(key, []).append(ex)
-
-        sess_conflicts = [grp for grp in by_day_session.values() if len(grp) > 1]
-        for grp in sess_conflicts:
-            same_session_rows.append({
-                "Student_ID": sid,
-                "Student_Name": sname,
-                "Academic_Advisor": adv_name,
-                "Day": grp[0]["day"],
-                "Date": grp[0]["date"],
-                "Session_Time": grp[0]["session"],
-                "Exams_Count": len(grp),
-                "Conflicting_Courses": " | ".join(x["course"] for x in grp),
-            })
-
-        by_day = {}
-        for ex in exams:
-            dkey = ex["date"].lower() or ex["day"].lower()
-            if dkey:
-                by_day.setdefault(dkey, []).append(ex)
-
-        day_overlaps = [grp for grp in by_day.values() if len(grp) > 1]
-        for grp in day_overlaps:
-            same_day_rows.append({
-                "Student_ID": sid,
-                "Student_Name": sname,
-                "Academic_Advisor": adv_name,
-                "Day": grp[0]["day"],
-                "Date": grp[0]["date"],
-                "Exams_In_Day": len(grp),
-                "Sessions": " | ".join(x["session"] for x in grp),
-                "Courses": " | ".join(x["course"] for x in grp),
-            })
-
-        dated_days = sorted(
-            [(ex["sort_key"][1], ex["sort_key"][2], ex["day"], ex["date"], ex["course"], ex["session"])
-             for ex in exams if ex["sort_key"][1] != pd.Timestamp.max],
-            key=lambda x: (x[0], x[1])
-        )
-        for i in range(len(dated_days)):
-            for j in range(i + 1, len(dated_days)):
-                diff_days = abs((dated_days[j][0] - dated_days[i][0]).days)
-                if 1 <= diff_days <= 2:
-                    two_day_rows.append({
-                        "Student_ID": sid,
-                        "Student_Name": sname,
-                        "Academic_Advisor": adv_name,
-                        "Day_1": f"{dated_days[i][2]} ({dated_days[i][3]})",
-                        "Course_1": f"{dated_days[i][4]} [{dated_days[i][5]}]",
-                        "Day_2": f"{dated_days[j][2]} ({dated_days[j][3]})",
-                        "Course_2": f"{dated_days[j][4]} [{dated_days[j][5]}]",
-                        "Gap_Days": diff_days,
-                    })
-
-        student_records.append({
-            "Student_ID": sid,
-            "Student_Name": sname,
-            "Academic_Advisor": adv_name,
-            "Total_Exams": len(exams),
-            "Same_Session_Conflicts": len(sess_conflicts),
-            "Same_Day_Overlaps": len(day_overlaps),
-            "Two_Day_Window_Hits": sum(
-                1 for x in two_day_rows if x["Student_ID"] == sid
-            ),
-            "Schedule_Details": " ; ".join(
-                f"{e['day']} {e['date']} ({e['session']}): {e['course']}" for e in exams
-            ),
-        })
-
-    return (
-        pd.DataFrame(student_records),
-        pd.DataFrame(same_session_rows),
-        pd.DataFrame(same_day_rows),
-        pd.DataFrame(two_day_rows),
-    )
-
-
-# ---------------- Auth & Header ----------------
-
-if "authed" not in st.session_state:
-    st.session_state.authed = False
-
-if not st.session_state.authed:
-    st.title("تسجيل دخول الإدارة")
-    pw = st.text_input("كلمة المرور:", type="password")
-    if st.button("دخول", type="primary"):
-        if pw == get_secret("admin_password"):
-            st.session_state.authed = True
-            st.rerun()
-        else:
-            st.error("كلمة المرور غير صحيحة.")
-    st.stop()
-
-settings = get_settings()
-st.title(f"إدارة — {settings['event_name']}")
-
-top_b1, top_b2, _ = st.columns([1, 1.5, 4])
-with top_b1:
-    if st.button("تسجيل خروج"):
-        st.session_state.authed = False
-        st.rerun()
-with top_b2:
-    if st.button("🔄 تحديث البيانات"):
-        _cached_get_all.clear()
-        st.rerun()
-
-tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
-    "⚙️ الإعدادات والتقديم",
-    "📤 رفع الإكسيل",
-    "📊 متابعة المرشدين",
-    "🖨️ تصدير PDF و Excel",
-    "📋 كشوف السكاشن والـ Subgroups",
-    "🗓️ Exam Conflict",
-])
-
-with tab1:
-    new_event = st.text_input("اسم الـ Event / نوع الطلب:", value=settings["event_name"])
-    new_status = st.radio(
-        "حالة التقديم للمرشدين:",
-        ["Open", "Closed"],
-        index=0 if settings["registration_status"] == "Open" else 1,
-        horizontal=True,
-    )
-    new_max = st.number_input(
-        "الحد الأقصى للمواد لكل طالب:",
-        min_value=1,
-        max_value=20,
-        value=int(settings.get("max_courses_per_student", "5") or 5),
-    )
-    new_ack = st.text_area(
-        "نص الإقرار / الملاحظات في تقرير المرشدين (PDF):",
-        value=settings.get("acknowledgment_note", DEFAULT_ACK_NOTE),
-        height=110,
-    )
-    if st.button("حفظ الإعدادات", type="primary"):
-        updated_settings = dict(settings)
-        updated_settings["event_name"] = new_event.strip()
-        updated_settings["registration_status"] = new_status
-        updated_settings["max_courses_per_student"] = str(new_max)
-        updated_settings["acknowledgment_note"] = new_ack.strip()
-        save_settings(updated_settings)
-        st.success("تم حفظ الإعدادات ونص التقرير في Google Sheets.")
-        st.rerun()
-
-with tab2:
-    c1, c2 = st.columns(2)
-    with c1:
-        st.markdown("**ملف تسجيل المواد (.xls / .xlsx)**")
-        reg_file = st.file_uploader("اختر الملف", type=["xls", "xlsx"], key="reg_up")
-        if reg_file and st.button("تحديث المواد"):
-            df_reg = parse_registration_excel(reg_file)
-            if not df_reg.empty:
-                replace_sheet("Registrations_Data", [df_reg.columns.tolist()] + df_reg.values.tolist())
-            st.success(f"تم تحديث {len(df_reg)} سجل (شامل السكاشن وأسماء المشرفين).")
-
-    with c2:
-        st.markdown("**ملف المرشدين (.xls / .xlsx) — Code | Student Name | Academic Guide**")
-        adv_file = st.file_uploader("اختر الملف", type=["xls", "xlsx"], key="adv_up")
-        if adv_file and st.button("تحديث المرشدين"):
-            df_adv = parse_advisors_excel(adv_file)
-            if not df_adv.empty:
-                replace_sheet("Advisors_Data", [df_adv.columns.tolist()] + df_adv.values.tolist())
-            st.success(f"تم تحديث {len(df_adv)} سجل.")
-
-with tab3:
-    adv_df = load_df("Advisors_Data")
-    req_df = load_df("Event_Requests")
-    if not req_df.empty and "Event_Name" in req_df.columns:
-        req_ev = req_df[req_df["Event_Name"].astype(str).str.strip() == settings["event_name"]].copy()
-    else:
-        req_ev = pd.DataFrame()
-
-    if not adv_df.empty:
-        total_per_adv = (
-            adv_df.assign(SID=adv_df["Student_ID"].apply(clean_id))
-            .groupby("Advisor_Name")["SID"]
-            .nunique()
-            .reset_index(name="إجمالي الطلاب")
-        )
-        if not req_ev.empty:
-            req_ev["SID"] = req_ev["Student_ID"].apply(clean_id)
-            done_st = req_ev.groupby("Advisor_Name")["SID"].nunique().reset_index(name="طلاب تم تسجيلهم")
-            done_cr = req_ev.groupby("Advisor_Name").size().reset_index(name="إجمالي المواد المسجلة")
-            summary = (
-                total_per_adv.merge(done_st, on="Advisor_Name", how="left")
-                .merge(done_cr, on="Advisor_Name", how="left")
-                .fillna(0)
-            )
-            summary["طلاب تم تسجيلهم"] = summary["طلاب تم تسجيلهم"].astype(int)
-            summary["إجمالي المواد المسجلة"] = summary["إجمالي المواد المسجلة"].astype(int)
-        else:
-            summary = total_per_adv
-            summary["طلاب تم تسجيلهم"] = 0
-            summary["إجمالي المواد المسجلة"] = 0
-        st.dataframe(summary, use_container_width=True)
-    else:
-        st.info("لا توجد بيانات مرشدين بعد.")
-
-with tab4:
-    req_df = load_df("Event_Requests")
-    if req_df.empty:
-        st.info("لا توجد طلبات مسجلة بعد.")
-    else:
-        ev_col = _pick_col(req_df, ["Event_Name", "event_name", "Event"])
-        crs_col = _pick_col(req_df, ["Course", "course"])
-
-        if ev_col:
-            req_ev = req_df[req_df[ev_col].astype(str).str.strip() == settings["event_name"]].copy()
-        else:
-            req_ev = req_df.copy()
-
-        st.dataframe(req_ev, use_container_width=True)
-
-        if not req_ev.empty:
-            safe_ev = re.sub(r"[^\w\-]+", "_", settings["event_name"])
-            ex_c1, ex_c2 = st.columns(2)
-            with ex_c1:
-                excel_buf = io.BytesIO()
-                with pd.ExcelWriter(excel_buf, engine="openpyxl") as writer:
-                    req_ev.to_excel(writer, index=False, sheet_name="Requests")
-                st.download_button(
-                    "📥 تحميل ملف Excel كامل (شامل اسم المرشد)",
-                    data=excel_buf.getvalue(),
-                    file_name=f"{safe_ev}_Requests.xlsx",
-                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                )
-            with ex_c2:
-                csv_bytes = req_ev.to_csv(index=False).encode("utf-8-sig")
-                st.download_button(
-                    "📥 تحميل ملف CSV كامل (شامل اسم المرشد)",
-                    data=csv_bytes,
-                    file_name=f"{safe_ev}_Requests.csv",
-                    mime="text/csv",
-                )
-
-            st.divider()
-
-        if not req_ev.empty and crs_col:
-            st.markdown("### 📄 تصدير كشوفات PDF")
-            pdf_mode = st.radio(
-                "هل الكشف المطلوب تصديره **تظلم** أم **قايمة (لجنة امتحانية)**؟",
-                ["قايمة (لجنة امتحانية)", "تظلم"],
-                horizontal=True,
-                key="pdf_export_mode",
-            )
-
-            courses_list = sorted(
-                req_ev[crs_col].dropna().astype(str).str.strip().replace("", pd.NA).dropna().unique().tolist()
-            )
-            col1, col2 = st.columns(2)
-            with col1:
-                sel_course = st.selectbox("اختر مادة:", courses_list)
-                if st.button("توليد PDF للمادة"):
-                    sub_c = req_ev[req_ev[crs_col].astype(str).str.strip() == sel_course]
-                    pdf_data = build_course_pdf_bytes(
-                        settings["event_name"], sel_course, sub_c, export_mode=pdf_mode
-                    )
-                    safe_name = re.sub(r"[^\w\-]+", "_", sel_course)
-                    st.download_button(
-                        f"تحميل {safe_name}.pdf",
-                        data=pdf_data,
-                        file_name=f"{safe_name}.pdf",
-                        mime="application/pdf",
-                    )
-            with col2:
-                if st.button("توليد ZIP لكل المواد"):
-                    zip_buf = io.BytesIO()
-                    with zipfile.ZipFile(zip_buf, "w", zipfile.ZIP_DEFLATED) as zf:
-                        for c in courses_list:
-                            sub_c = req_ev[req_ev[crs_col].astype(str).str.strip() == c]
-                            pdf_bytes = build_course_pdf_bytes(
-                                settings["event_name"], c, sub_c, export_mode=pdf_mode
-                            )
-                            safe_c = re.sub(r"[^\w\-]+", "_", c)
-                            zf.writestr(f"{safe_c}.pdf", pdf_bytes)
-                    st.download_button(
-                        "تحميل كل المواد (ZIP)",
-                        data=zip_buf.getvalue(),
-                        file_name=f"{re.sub(r'[^\w\-]+', '_', settings['event_name'])}_PDFs.zip",
-                        mime="application/zip",
-                    )
-
-with tab5:
-    st.subheader("توليد كشوف السكاشن والـ Subgroups (بالمادة أو باسم الدكتور)")
-
-    up_c1, up_c2 = st.columns(2)
-    with up_c1:
-        direct_reg_file = st.file_uploader(
-            "ملف تسجيل المواد (.xls / .xlsx) — اختياري لو مرفوع مسبقاً في Google Sheets",
-            type=["xls", "xlsx"],
-            key="tab5_reg_up",
-        )
-    with up_c2:
-        direct_adv_file = st.file_uploader(
-            "ملف المرشدين الأكاديميين (all advisors.xlsx) — اختياري لو مرفوع مسبقاً",
-            type=["xls", "xlsx"],
-            key="tab5_adv_up",
-        )
-
-    if direct_adv_file is not None:
-        adv_source_df = parse_advisors_excel(direct_adv_file)
-    else:
-        adv_source_df = load_df("Advisors_Data")
-
-    reference_advisors = []
-    if not adv_source_df.empty and "Advisor_Name" in adv_source_df.columns:
-        adv_map_norm = {}
-        for val in adv_source_df["Advisor_Name"].dropna():
-            clean_v = " ".join(str(val).strip().split())
-            if clean_v:
-                adv_map_norm.setdefault(normalize_name(clean_v), clean_v)
-        reference_advisors = sorted(adv_map_norm.values(), key=lambda x: x.lower())
-
-    if direct_reg_file is not None:
-        reg_source_df = parse_registration_excel(direct_reg_file)
-    else:
-        reg_source_df = load_df("Registrations_Data")
-
-    if reg_source_df.empty:
-        st.info("ارفع ملف تسجيل المواد (.xls / .xlsx) أعلاه أو حدّثه من تبويب (رفع الإكسيل).")
-    elif "Section" not in reg_source_df.columns:
-        st.warning("البيانات المحفوظة حالياً قديمة ولا تحتوي على عمود Section/Instructors. ارفع ملف التسجيل مرة واحدة لتحديثها.")
-    else:
-        rep_c1, rep_c2 = st.columns(2)
-        with rep_c1:
-            sec_report_type = st.selectbox(
-                "نوع الكشف",
-                ["Logbook Delivery", "Final Practical Presence", "Final Practical Grades"],
-                key="tab5_rep_type",
-            )
-        with rep_c2:
-            sec_include_date = True
-            if sec_report_type == "Logbook Delivery":
-                sec_include_date = st.checkbox("إضافة خانة تاريخ الاستلام", value=True, key="tab5_inc_date")
-
-        filter_mode = st.radio(
-            "طريقة التصفية والاختيار:",
-            ["حسب اسم الدكتور / Advisor (من Academic Advising)", "حسب المادة والـ Subgroups"],
-            horizontal=True,
-            key="tab5_filter_mode",
-        )
-
-        grouped_sections = []
-        for (crs, sec, inst_raw), grp_df in reg_source_df.groupby(
-            ["Course", "Section", "Instructors"], dropna=False, sort=False
-        ):
-            crs_s = str(crs).strip()
-            sec_s = str(sec).strip()
-            inst_list = split_cell_names(inst_raw, reference_advisors=reference_advisors)
-            is_sub = sec_s.lower().startswith("subgroup:")
-            sub_clean = sec_s.split(":", 1)[1].strip() if is_sub else sec_s
-            grouped_sections.append({
-                "course": crs_s,
-                "section": sec_s,
-                "sub_clean": sub_clean,
-                "is_subgroup": is_sub,
-                "instructors": inst_list,
-                "df": grp_df[["Code", "Student Name"]].drop_duplicates().reset_index(drop=True),
-            })
-
-        selected_items = []
-
-        if filter_mode.startswith("حسب اسم الدكتور"):
-            if not reference_advisors:
-                st.warning("ارفع ملف all advisors.xlsx (أو حدّث المرشدين في تبويب رفع الإكسيل) لاعتماد الأسماء منه.")
-            else:
-                sel_doc = st.selectbox("اختر اسم الدكتور / Advisor:", options=reference_advisors, key="tab5_doc_sel")
-                only_subs = st.checkbox("عرض الـ Subgroups فقط (استبعاد Group العام)", value=True, key="tab5_only_subs")
-
-                sel_doc_norm = normalize_name(sel_doc)
-                doc_sections = [
-                    item for item in grouped_sections
-                    if any(normalize_name(n) == sel_doc_norm for n in item["instructors"])
-                    and (not only_subs or item["is_subgroup"])
-                ]
-
-                if not doc_sections:
-                    st.info("لا توجد سكاشن مطابقة لهذا الاسم في البيانات الحالية.")
-                else:
-                    labels = [
-                        f"{it['course']} — {it['section']} ({len(it['df'])} طالب)"
-                        for it in doc_sections
-                    ]
-                    chosen_idxs = st.multiselect(
-                        "سكاشن الدكتور (محددة بالكامل افتراضياً):",
-                        options=list(range(len(doc_sections))),
-                        default=list(range(len(doc_sections))),
-                        format_func=lambda i: labels[i],
-                        key="tab5_doc_secs",
-                    )
-                    selected_items = [doc_sections[i] for i in chosen_idxs]
-
-        else:
-            all_courses = sorted(list({it["course"] for it in grouped_sections}))
-            chosen_courses = st.multiselect(
-                "اختر مادة أو أكثر:",
-                options=all_courses,
-                default=all_courses[:1] if all_courses else [],
-                key="tab5_courses_sel",
-            )
-            for crs in chosen_courses:
-                crs_secs = [it for it in grouped_sections if it["course"] == crs]
-                crs_subs = [it for it in crs_secs if it["is_subgroup"]]
-                target_pool = crs_subs if crs_subs else crs_secs
-
-                st.markdown(f"**{crs}**")
-                sub_mode = st.radio(
-                    f"اختيار السكاشن ({crs}):",
-                    ["All Subgroups", "تحديد Subgroups معينة"],
-                    horizontal=True,
-                    key=f"tab5_submode_{crs}",
-                )
-                if sub_mode == "All Subgroups":
-                    selected_items.extend(target_pool)
-                else:
-                    sub_names = [it["sub_clean"] for it in target_pool]
-                    picked_subs = st.multiselect(
-                        f"اختر Subgroups ({crs}):",
-                        options=sub_names,
-                        default=sub_names[:2],
-                        key=f"tab5_subpick_{crs}",
-                    )
-                    selected_items.extend([it for it in target_pool if it["sub_clean"] in picked_subs])
-
-        if selected_items:
-            st.divider()
-            st.markdown(f"**عدد الكشوف المختارة للطباعة/التصدير:** `{len(selected_items)}`")
-
-            for it in selected_items:
-                with st.expander(f"{it['course']} | {it['section']} — ({len(it['df'])} طالب)", expanded=False):
-                    st.caption(f"المشرفون: {', '.join(it['instructors'])}")
-                    st.dataframe(it["df"], use_container_width=True, hide_index=True)
-
-            exp_c1, exp_c2 = st.columns(2)
-            with exp_c1:
-                if st.button("🖨️ توليد ملف PDF واحد مدمج لكل السكاشن المختارة", type="primary", key="tab5_gen_pdf"):
-                    merged_pdf = build_sections_multi_pdf_bytes(
-                        selected_items,
-                        report_type=sec_report_type,
-                        include_date=sec_include_date,
-                    )
-                    st.download_button(
-                        "📥 تحميل ملف الـ PDF المدمج",
-                        data=merged_pdf,
-                        file_name=f"{sec_report_type.replace(' ', '_')}_Sections.pdf",
-                        mime="application/pdf",
-                        key="tab5_dl_pdf",
-                    )
-
-            with exp_c2:
-                excel_out = io.BytesIO()
-                with pd.ExcelWriter(excel_out, engine="openpyxl") as writer:
-                    used_names = set()
-                    for idx_it, it in enumerate(selected_items):
-                        c_code, _ = split_course_code_name(it["course"])
-                        raw_tab = f"{c_code}_{it['sub_clean']}".strip("_") or f"Sheet_{idx_it+1}"
-                        safe_tab = re.sub(r"[\[\]\:\*\?\/\\]", "_", raw_tab)[:31]
-                        if safe_tab in used_names:
-                            safe_tab = f"{safe_tab[:27]}_{idx_it+1}"
-                        used_names.add(safe_tab)
-
-                        df_ex = it["df"].copy()
-                        df_ex.insert(0, "#", range(1, len(df_ex) + 1))
-                        df_ex.rename(columns={"Code": "ID", "Student Name": "اسم الطالب"}, inplace=True)
-                        if sec_report_type == "Logbook Delivery":
-                            if sec_include_date:
-                                df_ex["تاريخ الاستلام"] = ""
-                            df_ex["التوقيع باللغة الإنجليزية"] = ""
-                        elif sec_report_type == "Final Practical Presence":
-                            df_ex["التاريخ"] = ""
-                            df_ex["الحضور / التوقيع"] = ""
-                        else:
-                            df_ex["الدرجة"] = ""
-                            df_ex["التوقيع"] = ""
-                        df_ex.to_excel(writer, sheet_name=safe_tab, index=False)
-
-                st.download_button(
-                    "📥 تحميل ملف Excel (كل سكشن في شيت)",
-                    data=excel_out.getvalue(),
-                    file_name=f"{sec_report_type.replace(' ', '_')}_Sections.xlsx",
-                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                    key="tab5_dl_excel",
-                )
-
-with tab6:
-    st.subheader("تحليل تعارضات وضغط الامتحانات (Exam Conflict & Advisor Filter)")
-
-    u_col1, u_col2, u_col3 = st.columns(3)
-    with u_col1:
-        conflict_sched_files = st.file_uploader(
-            "1) ارفع جداول الامتحانات (JPG / PNG / PDF — عدد غير محدود)",
-            type=["jpg", "jpeg", "png", "pdf", "xlsx", "xls"],
-            accept_multiple_files=True,
-            key="tab6_sched_files",
-        )
-    with u_col2:
-        conflict_reg_file = st.file_uploader(
-            "2) ملف Course Registration (.xls / .xlsx) — اختياري لو مرفوع مسبقاً",
-            type=["xls", "xlsx"],
-            key="tab6_reg_file",
-        )
-    with u_col3:
-        conflict_adv_file = st.file_uploader(
-            "3) ملف Academic Advisors (.xls / .xlsx) — اختياري لو مرفوع مسبقاً",
-            type=["xls", "xlsx"],
-            key="tab6_adv_file",
-        )
-
-    if "exam_schedule_editor_df" not in st.session_state:
-        st.session_state.exam_schedule_editor_df = pd.DataFrame(
-            columns=["Source", "Day", "Date", "Session_Time", "Course", "Raw_OCR_Note"]
-        )
-
-    if conflict_sched_files:
-        excel_or_imgs = []
-        media_files = []
-        for f in conflict_sched_files:
-            if f.name.lower().endswith((".xlsx", ".xls")):
-                excel_or_imgs.append(f)
-            else:
-                media_files.append(f)
-
-        if st.button("🔍 تشغيل OCR وقراءة الجداول المرفوعة", type="primary", key="tab6_run_ocr"):
-            collected_dfs = []
-            if media_files:
-                with st.spinner("جاري تحويل ملفات PDF/JPG وتشغيل OCR..."):
-                    pages = uploaded_files_to_images(media_files)
-                    collected_dfs.append(extract_schedule_rows_from_images(pages))
-            for ef in excel_or_imgs:
-                xls_tmp = pd.ExcelFile(ef)
-                for sh in xls_tmp.sheet_names:
-                    tmp_df = pd.read_excel(ef, sheet_name=sh)
-                    tmp_df["Source"] = f"{ef.name} [{sh}]"
-                    collected_dfs.append(tmp_df)
-            if collected_dfs:
-                st.session_state.exam_schedule_editor_df = pd.concat(collected_dfs, ignore_index=True).fillna("")
-
-    st.markdown("### 📝 جدول مواعيد الامتحانات (قابل للتعديل والمراجعة قبل الحساب)")
-    edited_sched_df = st.data_editor(
-        st.session_state.exam_schedule_editor_df,
-        num_rows="dynamic",
-        use_container_width=True,
-        key="tab6_sched_editor",
-    )
-
-    if not edited_sched_df.empty:
-        tmpl_buf = io.BytesIO()
-        with pd.ExcelWriter(tmpl_buf, engine="openpyxl") as writer:
-            edited_sched_df.to_excel(writer, index=False, sheet_name="Exam_Schedule")
-        st.download_button(
-            "📥 حفظ جدول الامتحانات المعدّل كـ Excel",
-            data=tmpl_buf.getvalue(),
-            file_name="Exam_Schedule_Reviewed.xlsx",
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            key="tab6_save_sched_xl",
-        )
-
-    reg_for_conflict = (
-        parse_registration_excel(conflict_reg_file)
-        if conflict_reg_file is not None
-        else load_df("Registrations_Data")
-    )
-    adv_for_conflict = (
-        parse_advisors_excel(conflict_adv_file)
-        if conflict_adv_file is not None
-        else load_df("Advisors_Data")
-    )
-
-    advisor_filter_options = ["الكل"]
-    if not adv_for_conflict.empty and "Advisor_Name" in adv_for_conflict.columns:
-        advs = sorted(
-            {str(x).strip() for x in adv_for_conflict["Advisor_Name"].dropna() if str(x).strip()},
-            key=lambda s: s.lower(),
-        )
-        advisor_filter_options.extend(advs)
-
-    selected_adv_filter = st.selectbox(
-        "فلترة حسب Academic Advisor:",
-        options=advisor_filter_options,
-        key="tab6_adv_filter",
-    )
-
-    if st.button("⚡ حساب التعارضات والضغط (Same Session / Same Day / 2-Day Window)", type="primary", key="tab6_calc"):
-        stud_df, sess_df, day_df, twoday_df = analyze_exam_conflicts(
-            schedule_df=edited_sched_df,
-            reg_df=reg_for_conflict,
-            adv_df=adv_for_conflict,
-            selected_advisor=selected_adv_filter,
-        )
-
-        m1, m2, m3, m4 = st.columns(4)
-        m1.metric("إجمالي الطلاب المفحوصين", len(stud_df))
-        m2.metric("تعارض نفس الـ Session", len(sess_df))
-        m3.metric("أكثر من امتحان في نفس اليوم", len(day_df))
-        m4.metric("امتحانات في يومين متتاليين / نافذة يومين", len(twoday_df))
-
-        st.markdown("#### 🔴 تعارض في نفس الـ Session / التوقيت")
-        st.dataframe(sess_df if not sess_df.empty else pd.DataFrame([{"النتيجة": "لا يوجد تعارض في نفس السيشن"}]), use_container_width=True, hide_index=True)
-
-        st.markdown("#### 🟠 أكثر من امتحان في نفس اليوم (Same Day)")
-        st.dataframe(day_df if not day_df.empty else pd.DataFrame([{"النتيجة": "لا يوجد طالب لديه أكثر من امتحان في يوم واحد"}]), use_container_width=True, hide_index=True)
-
-        st.markdown("#### 🟡 امتحانات في يومين متتاليين أو خلال يومين (Two-Day Load)")
-        st.dataframe(twoday_df if not twoday_df.empty else pd.DataFrame([{"النتيجة": "لا يوجد ضغط في يومين متتاليين"}]), use_container_width=True, hide_index=True)
-
-        st.markdown("#### 📋 جدول الطلاب وجدول مواعيدهم الكامل")
-        st.dataframe(stud_df, use_container_width=True, hide_index=True)
-
-        if not stud_df.empty:
-            rep_buf = io.BytesIO()
-            with pd.ExcelWriter(rep_buf, engine="openpyxl") as writer:
-                stud_df.to_excel(writer, index=False, sheet_name="Students_Summary")
-                if not sess_df.empty:
-                    sess_df.to_excel(writer, index=False, sheet_name="Same_Session_Conflict")
-                if not day_df.empty:
-                    day_df.to_excel(writer, index=False, sheet_name="Same_Day_Overlaps")
-                if not twoday_df.empty:
-                    twoday_df.to_excel(writer, index=False, sheet_name="Two_Day_Load")
-
-            safe_adv = re.sub(r"[^\w\-]+", "_", selected_adv_filter)
-            st.download_button(
-                "📥 تحميل تقرير التعارضات كاملاً (Excel)",
-                data=rep_buf.getvalue(),
-                file_name=f"Exam_Conflict_{safe_adv}.xlsx",
-                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                key="tab6_dl_report",
-            )
+        reg
