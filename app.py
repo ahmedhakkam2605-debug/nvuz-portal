@@ -1,15 +1,19 @@
+from datetime import datetime, timedelta
 from difflib import SequenceMatcher
+import email.utils
+from email.message import EmailMessage
 import html
 import io
 import os
 import re
+import smtplib
+import ssl
 import time
 import zipfile
 import pandas as pd
 import requests
 from requests.exceptions import ReadTimeout, RequestException
 import streamlit as st
-from weasyprint import HTML
 
 st.set_page_config(page_title="إدارة الكشوفات وجدولة الامتحانات", layout="wide")
 
@@ -42,7 +46,6 @@ def normalize_name(name: str) -> str:
 
 
 def extract_course_code_and_title(text: str) -> tuple:
-    """يستخرج (الكود, الاسم) بأشكال متعددة وينظف الزوائد والرموز."""
     if text is None or pd.isna(text):
         return "", ""
     s = " ".join(str(text).strip().split())
@@ -80,7 +83,6 @@ def extract_course_code_and_title(text: str) -> tuple:
 
 
 def format_code_dash_name(text: str) -> str:
-    """يرجع الصيغة المرتبة: 'CODE - Course Name' أو الاسم منظفاً لو مفيش كود."""
     code, title = extract_course_code_and_title(text)
     if code and title:
         return f"{code} - {title}"
@@ -90,7 +92,6 @@ def format_code_dash_name(text: str) -> str:
 
 
 def normalize_course_key(text: str) -> str:
-    """يستخرج ويطبع كود المادة أو اسمها للمطابقة المرنة بين الجداول."""
     if text is None or pd.isna(text):
         return ""
     code, title = extract_course_code_and_title(text)
@@ -108,6 +109,8 @@ def split_course_code_name(course_full: str):
 
 
 def _pick_col(df: pd.DataFrame, candidates: list, fallback_idx: int = None) -> str:
+    if df is None or df.empty:
+        return ""
     lower_map = {str(c).strip().lower(): c for c in df.columns}
     for cand in candidates:
         key = cand.strip().lower()
@@ -171,10 +174,33 @@ def replace_sheet(sheet_name: str, rows: list):
     _cached_get_all.clear()
 
 
+def append_rows_to_sheet(sheet_name: str, headers: list, new_rows: list):
+    existing_df = load_df(sheet_name)
+    if existing_df.empty:
+        full_rows = [headers] + new_rows
+    else:
+        cols = list(existing_df.columns)
+        for h in headers:
+            if h not in cols:
+                cols.append(h)
+        existing_df = existing_df.reindex(columns=cols, fill_value="")
+        existing_matrix = existing_df.values.tolist()
+        mapped_new = []
+        for nr in new_rows:
+            row_map = {headers[i]: nr[i] if i < len(nr) else "" for i in range(len(headers))}
+            mapped_new.append([row_map.get(c, "") for c in cols])
+        full_rows = [cols] + existing_matrix + mapped_new
+    replace_sheet(sheet_name, full_rows)
+
+
+# ---------------- Deadline & Countdown Helpers ----------------
+
 def get_settings() -> dict:
     defaults = {
         "event_name": "Makeup Exam - Fall 2026",
         "registration_status": "Open",
+        "deadline_datetime": "",
+        "allow_late_submissions": "No",
         "max_courses_per_student": "5",
         "acknowledgment_note": DEFAULT_ACK_NOTE,
     }
@@ -197,28 +223,307 @@ def save_settings(settings_dict: dict):
     replace_sheet("Settings", rows)
 
 
-def split_cell_names(raw_text: str, reference_advisors: list = None) -> list:
-    if not raw_text or pd.isna(raw_text):
-        return []
-    parts = [" ".join(p.strip().split()) for p in str(raw_text).split(" - ") if p.strip()]
-    if not reference_advisors:
-        return parts
+def parse_deadline_dt(raw_str: str):
+    s = str(raw_str or "").strip()
+    if not s:
+        return None
+    for fmt in (
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d %H:%M",
+        "%Y/%m/%d %H:%M:%S",
+        "%Y/%m/%d %H:%M",
+        "%d/%m/%Y %H:%M:%S",
+        "%d/%m/%Y %H:%M",
+        "%Y-%m-%d",
+    ):
+        try:
+            dt = datetime.strptime(s, fmt)
+            if fmt == "%Y-%m-%d":
+                dt = dt.replace(hour=23, minute=59, second=59)
+            return dt
+        except ValueError:
+            continue
+    return None
 
-    ref_by_norm = {normalize_name(n): n for n in reference_advisors if normalize_name(n)}
-    resolved = []
-    for p in parts:
-        pn = normalize_name(p)
-        if pn in ref_by_norm:
-            resolved.append(ref_by_norm[pn])
+
+def evaluate_submission_window(settings: dict, now_dt: datetime = None) -> dict:
+    now = now_dt or datetime.now()
+    manual_open = str(settings.get("registration_status", "Open")).strip().lower() == "open"
+    allow_late = str(settings.get("allow_late_submissions", "No")).strip().lower() in ("yes", "true", "1", "نعم")
+    deadline_dt = parse_deadline_dt(settings.get("deadline_datetime", ""))
+
+    past_deadline = bool(deadline_dt is not None and now >= deadline_dt)
+
+    if not manual_open:
+        is_open_for_submission = False
+        is_late_mode = False
+        status_code = "Closed"
+        status_label = "Closed (مغلق يدوياً)"
+    elif past_deadline and not allow_late:
+        is_open_for_submission = False
+        is_late_mode = False
+        status_code = "Expired_Closed"
+        status_label = "Closed — Deadline Ended (انتهى الموعد وأُغلق)"
+    elif past_deadline and allow_late:
+        is_open_for_submission = True
+        is_late_mode = True
+        status_code = "Late_Window"
+        status_label = "Open — Late Submissions (تسجيل متأخر Late)"
+    else:
+        is_open_for_submission = True
+        is_late_mode = False
+        status_code = "Open_OnTime"
+        status_label = "Open — On Time (مفتوح في الموعد)"
+
+    return {
+        "now": now,
+        "deadline_dt": deadline_dt,
+        "past_deadline": past_deadline,
+        "allow_late": allow_late,
+        "manual_open": manual_open,
+        "is_open_for_submission": is_open_for_submission,
+        "is_late_mode": is_late_mode,
+        "status_code": status_code,
+        "status_label": status_label,
+        "submission_tag": "Late" if is_late_mode else "On Time",
+    }
+
+
+def render_live_countdown(deadline_dt: datetime, allow_late: bool, manual_open: bool):
+    if deadline_dt is None:
+        st.info("لم يتم تحديد موعد Deadline بعد. يمكنك ضبطه من تبويب **⚙️ الإعدادات والـ Deadline**.")
+        return
+
+    target_ms = int(deadline_dt.timestamp() * 1000)
+    dl_text = html.escape(deadline_dt.strftime("%Y-%m-%d %H:%M:%S"))
+    late_note = (
+        "السماح بالتسجيل المتأخر (وسم Late) مفعّل بعد انتهاء العد التنازلي."
+        if allow_late
+        else "سيتم إغلاق التقديم تلقائياً فور وصول العد التنازلي إلى الصفر."
+    )
+    manual_note = "" if manual_open else " (ملاحظة: حالة التقديم الأساسية مضبوطة حالياً على Closed)"
+
+    countdown_html = f"""
+    <div style="background:#f8fafc;border:1px solid #cbd5e1;border-right:5px solid #1f4e78;padding:12px 16px;border-radius:8px;margin:8px 0 14px 0;font-family:'Segoe UI',Tahoma,Arial,sans-serif;" dir="rtl">
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
+        <div>
+          <div style="font-size:13px;font-weight:700;color:#0f172a;">
+            ⏳ العد التنازلي للـ Deadline: <span style="color:#1f4e78;direction:ltr;display:inline-block;">{dl_text}</span>
+          </div>
+          <div style="font-size:12px;color:#475569;margin-top:3px;">
+            {html.escape(late_note)}{html.escape(manual_note)}
+          </div>
+        </div>
+        <div id="adab-countdown-box" style="font-size:18px;font-weight:800;color:#b91c1c;background:#fff;border:1px solid #e2e8f0;padding:6px 14px;border-radius:6px;direction:ltr;">
+          --d : --h : --m : --s
+        </div>
+      </div>
+    </div>
+    <script>
+      (function() {{
+        const target = {target_ms};
+        const box = document.getElementById("adab-countdown-box");
+        function tick() {{
+          if (!box) return;
+          const diff = target - Date.now();
+          if (diff <= 0) {{
+            box.innerText = "00d : 00h : 00m : 00s (DEADLINE REACHED)";
+            box.style.color = "#991b1b";
+            box.style.background = "#fef2f2";
+            return;
+          }}
+          const totalSec = Math.floor(diff / 1000);
+          const days = Math.floor(totalSec / 86400);
+          const hours = Math.floor((totalSec % 86400) / 3600);
+          const mins = Math.floor((totalSec % 3600) / 60);
+          const secs = totalSec % 60;
+          const pad = (n) => String(n).padStart(2, "0");
+          box.innerText = `${{pad(days)}}d : ${{pad(hours)}}h : ${{pad(mins)}}m : ${{pad(secs)}}s`;
+        }}
+        tick();
+        setInterval(tick, 1000);
+      }})();
+    </script>
+    """
+    st.components.v1.html(countdown_html, height=82)
+
+
+# ---------------- Late Advisors & Email Alert Helpers ----------------
+
+def compute_late_advisors_df(
+    adv_df: pd.DataFrame,
+    req_ev_df: pd.DataFrame,
+    cred_df: pd.DataFrame,
+    alerts_log_df: pd.DataFrame,
+) -> pd.DataFrame:
+    if adv_df is None or adv_df.empty:
+        return pd.DataFrame()
+
+    adv_id_col = _pick_col(adv_df, ["Student_ID", "Code", "ID"])
+    adv_name_col = _pick_col(adv_df, ["Advisor_Name", "Academic Guide", "Advisor"])
+    if not adv_id_col or not adv_name_col:
+        return pd.DataFrame()
+
+    email_by_norm = {}
+    if cred_df is not None and not cred_df.empty:
+        c_name_col = _pick_col(cred_df, ["Advisor_Name", "Academic Guide", "Advisor", "Username", "Name"])
+        c_email_col = _pick_col(cred_df, ["Email", "Advisor_Email", "E-mail", "Mail"])
+        if c_name_col and c_email_col:
+            for _, cr in cred_df.iterrows():
+                nm = " ".join(str(cr.get(c_name_col, "") or "").strip().split())
+                em = str(cr.get(c_email_col, "") or "").strip()
+                if nm and em:
+                    email_by_norm[normalize_name(nm)] = em
+
+    done_students_by_adv = {}
+    submitted_rows_by_adv = {}
+    if req_ev_df is not None and not req_ev_df.empty:
+        r_sid_col = _pick_col(req_ev_df, ["Student_ID", "Code", "ID"])
+        r_adv_col = _pick_col(req_ev_df, ["Advisor_Name", "Academic Guide", "Advisor"])
+        if r_sid_col and r_adv_col:
+            for _, rr in req_ev_df.iterrows():
+                ak = normalize_name(rr.get(r_adv_col, ""))
+                sk = clean_id(rr.get(r_sid_col, ""))
+                if ak:
+                    submitted_rows_by_adv[ak] = submitted_rows_by_adv.get(ak, 0) + 1
+                    if sk:
+                        done_students_by_adv.setdefault(ak, set()).add(sk)
+
+    last_alert_by_adv = {}
+    alert_count_by_adv = {}
+    if alerts_log_df is not None and not alerts_log_df.empty:
+        l_adv_col = _pick_col(alerts_log_df, ["Advisor_Name", "Advisor"])
+        l_lvl_col = _pick_col(alerts_log_df, ["Alert_Level", "Level"])
+        l_dt_col = _pick_col(alerts_log_df, ["Sent_At", "Timestamp", "Date"])
+        l_st_col = _pick_col(alerts_log_df, ["Status"])
+        if l_adv_col:
+            for _, lr in alerts_log_df.iterrows():
+                st_val = str(lr.get(l_st_col, "Sent") or "").strip().lower() if l_st_col else "sent"
+                if st_val.startswith("failed"):
+                    continue
+                ak = normalize_name(lr.get(l_adv_col, ""))
+                if not ak:
+                    continue
+                alert_count_by_adv[ak] = alert_count_by_adv.get(ak, 0) + 1
+                lvl = str(lr.get(l_lvl_col, "") or "").strip() if l_lvl_col else ""
+                dt_v = str(lr.get(l_dt_col, "") or "").strip() if l_dt_col else ""
+                last_alert_by_adv[ak] = f"{lvl} ({dt_v})".strip(" ()")
+
+    students_per_adv = {}
+    display_name_by_adv = {}
+    for _, ar in adv_df.iterrows():
+        raw_adv = " ".join(str(ar.get(adv_name_col, "") or "").strip().split())
+        sid = clean_id(ar.get(adv_id_col, ""))
+        if not raw_adv:
+            continue
+        ak = normalize_name(raw_adv)
+        display_name_by_adv.setdefault(ak, raw_adv)
+        if sid:
+            students_per_adv.setdefault(ak, set()).add(sid)
+
+    rows = []
+    for ak, adv_disp in sorted(display_name_by_adv.items(), key=lambda x: x[1].lower()):
+        total_st = len(students_per_adv.get(ak, set()))
+        done_st = len(done_students_by_adv.get(ak, set()))
+        pending_st = max(0, total_st - done_st)
+        rows.append({
+            "Advisor_Name": adv_disp,
+            "Email": email_by_norm.get(ak, ""),
+            "Total_Students": total_st,
+            "Submitted_Students": done_st,
+            "Pending_Students": pending_st,
+            "Submitted_Entries": submitted_rows_by_adv.get(ak, 0),
+            "Alerts_Sent": alert_count_by_adv.get(ak, 0),
+            "Last_Alert": last_alert_by_adv.get(ak, "—"),
+        })
+
+    df_out = pd.DataFrame(rows)
+    if not df_out.empty:
+        df_out = df_out.sort_values(by=["Pending_Students", "Advisor_Name"], ascending=[False, True]).reset_index(drop=True)
+    return df_out
+
+
+def build_alert_email_body(
+    advisor_name: str,
+    event_name: str,
+    pending_count: int,
+    deadline_str: str,
+    alert_level: str,
+    custom_note: str = "",
+) -> tuple:
+    dl_line = deadline_str.strip() if str(deadline_str or "").strip() else "Not specified"
+    subject = f"[{alert_level}] Action Required: Student Registration — {event_name}"
+
+    urgency_line = {
+        "1st Alert": "This is a friendly reminder to complete the registration form for your students.",
+        "2nd Alert": "This is a second reminder as the deadline is approaching. Please fill out the form for your students soon.",
+        "3rd / Final Alert": "This is a final urgent alert before the deadline. Please complete the form for your students immediately.",
+    }.get(alert_level, "Please complete the registration form for your students.")
+
+    lines = [
+        f"Dear Dr. {advisor_name},",
+        "",
+        urgency_line,
+        f"You have to fill the form please for your students ({pending_count} pending student(s)) for: {event_name}.",
+        f"Deadline: {dl_line}",
+    ]
+    if str(custom_note or "").strip():
+        lines.extend(["", f"Note: {custom_note.strip()}"])
+    lines.extend([
+        "",
+        "Best regards,",
+        get_secret("smtp_from_name", "Academic Announcements & Control"),
+    ])
+    return subject, "\n".join(lines)
+
+
+def send_alert_email(to_email: str, subject: str, body_text: str) -> tuple:
+    smtp_host = get_secret("smtp_host")
+    smtp_port_raw = get_secret("smtp_port", "587")
+    smtp_user = get_secret("smtp_user")
+    smtp_password = get_secret("smtp_password")
+    from_email = get_secret("smtp_from_email") or smtp_user
+    from_name = get_secret("smtp_from_name", "Announcements")
+    use_ssl_raw = get_secret("smtp_use_ssl", "false").lower()
+
+    if not smtp_host or not from_email:
+        return False, "Missing SMTP configuration in st.secrets (smtp_host / smtp_from_email)"
+
+    try:
+        smtp_port = int(smtp_port_raw or "587")
+    except ValueError:
+        smtp_port = 587
+
+    msg = EmailMessage()
+    msg["Subject"] = subject
+    msg["From"] = email.utils.formataddr((from_name, from_email))
+    msg["To"] = to_email
+    msg.set_content(body_text)
+
+    try:
+        if use_ssl_raw in ("1", "true", "yes") or smtp_port == 465:
+            ctx = ssl.create_default_context()
+            with smtplib.SMTP_SSL(smtp_host, smtp_port, timeout=20, context=ctx) as server:
+                if smtp_user and smtp_password:
+                    server.login(smtp_user, smtp_password)
+                server.send_message(msg)
         else:
-            matched_ref = None
-            for r_norm, r_disp in ref_by_norm.items():
-                if pn and (pn in r_norm or r_norm in pn):
-                    matched_ref = r_disp
-                    break
-            resolved.append(matched_ref if matched_ref else p)
-    return resolved
+            with smtplib.SMTP(smtp_host, smtp_port, timeout=20) as server:
+                server.ehlo()
+                try:
+                    server.starttls(context=ssl.create_default_context())
+                    server.ehlo()
+                except Exception:
+                    pass
+                if smtp_user and smtp_password:
+                    server.login(smtp_user, smtp_password)
+                server.send_message(msg)
+        return True, "Sent"
+    except Exception as e:
+        return False, str(e)
 
+
+# ---------------- Excel & PDF Helpers ----------------
 
 def parse_advisors_excel(uploaded_file) -> pd.DataFrame:
     xls = pd.ExcelFile(uploaded_file)
@@ -334,7 +639,6 @@ def parse_registration_bytes(file_bytes: bytes, file_name: str) -> pd.DataFrame:
 
 @st.cache_data(show_spinner=False)
 def parse_schedule_excel_bytes(file_bytes: bytes, file_name: str) -> pd.DataFrame:
-    """يقرأ ملف جدول الامتحانات من الإكسيل (يفضل شيت Exam_Schedule ويتجاهل شيت Guide)."""
     bio = io.BytesIO(file_bytes)
     xls = pd.ExcelFile(bio)
     target_sheets = []
@@ -375,13 +679,8 @@ def parse_schedule_excel_bytes(file_bytes: bytes, file_name: str) -> pd.DataFram
 
 
 def find_unmatched_course_suggestions(schedule_df: pd.DataFrame, reg_df: pd.DataFrame) -> list:
-    """
-    يكتشف أي مادة في جدول الامتحانات لم يحدث لها تطابق مباشر في Course Registration
-    (مثل: Faculty Elective أو صياغة مختلفة) ويرشح أقرب مادة بالكود والاسم لكي يسأل المستخدم ويؤكد.
-    """
     if schedule_df.empty or reg_df.empty:
         return []
-
     crs_col = _pick_col(reg_df, ["Course", "course"])
     if not crs_col:
         return []
@@ -448,6 +747,14 @@ def find_unmatched_course_suggestions(schedule_df: pd.DataFrame, reg_df: pd.Data
     return suggestions
 
 
+def _img_to_data_uri(img_path: str) -> str:
+    import base64
+    with open(img_path, "rb") as f:
+        b64 = base64.b64encode(f.read()).decode("ascii")
+    ext = os.path.splitext(img_path)[1].lower().lstrip(".") or "png"
+    return f"data:image/{ext};base64,{b64}"
+
+
 def _get_logos_html():
     base_dir = os.path.dirname(os.path.abspath(__file__))
     right_logo_path = os.path.join(base_dir, "logo_right.png")
@@ -455,7 +762,7 @@ def _get_logos_html():
 
     if os.path.exists(right_logo_path):
         right_logo_html = (
-            f'<img src="file://{right_logo_path}" alt="Right Logo" '
+            f'<img src="{_img_to_data_uri(right_logo_path)}" alt="Right Logo" '
             f'style="height: 54px; width: auto; object-fit: contain;">'
         )
     else:
@@ -466,7 +773,7 @@ def _get_logos_html():
 
     if os.path.exists(left_logo_path):
         left_logo_html = (
-            f'<img src="file://{left_logo_path}" alt="Left Logo" '
+            f'<img src="{_img_to_data_uri(left_logo_path)}" alt="Left Logo" '
             f'style="height: 42px; width: auto; object-fit: contain;">'
         )
     else:
@@ -475,6 +782,15 @@ def _get_logos_html():
             "Faculty of Oral and Dental Medicine<br>كلية طب الفم والأسنان</div>"
         )
     return base_dir, right_logo_html, left_logo_html
+
+
+def _print_toolbar_html() -> str:
+    return """
+    <div class="no-print" style="background:#1f4e78;color:#fff;padding:10px 16px;margin-bottom:14px;border-radius:6px;display:flex;justify-content:space-between;align-items:center;font-family:Arial,sans-serif;">
+      <span>اضغط <b>طباعة / حفظ كـ PDF</b> واختر <b>Save as PDF</b> لحفظ الكشف بنفس تنسيق الجامعة.</span>
+      <button onclick="window.print()" style="background:#ffffff;color:#1f4e78;border:none;padding:7px 16px;font-weight:bold;border-radius:4px;cursor:pointer;font-size:10pt;">🖨️ طباعة / حفظ كـ PDF</button>
+    </div>
+    """
 
 
 def build_course_pdf_bytes(
@@ -501,18 +817,16 @@ def build_course_pdf_bytes(
     students_sorted = df_work.sort_values(by="_sid").reset_index(drop=True)
     total_count = len(students_sorted)
 
-    base_dir, right_logo_html, left_logo_html = _get_logos_html()
+    _, right_logo_html, left_logo_html = _get_logos_html()
     is_grievance = export_mode.strip().startswith("تظلم")
 
     rows_html = ""
     for idx, row in students_sorted.iterrows():
-        sid_esc = html.escape(row["_sid"])
-        sname_esc = html.escape(row["_sname"])
         rows_html += f"""
         <tr>
             <td>{idx + 1}</td>
-            <td>{sid_esc}</td>
-            <td>{sname_esc}</td>
+            <td>{html.escape(row["_sid"])}</td>
+            <td>{html.escape(row["_sname"])}</td>
             <td></td>
         </tr>
         """
@@ -545,26 +859,23 @@ def build_course_pdf_bytes(
   </div>
 """
     else:
-        event_esc = html.escape(event_title)
-        cname_esc = html.escape(course_name)
-        ccode_esc = html.escape(course_code)
         body_inner = f"""
   <div class="top-header">
     <div class="top-right">{right_logo_html}</div>
     <div class="top-center"></div>
     <div class="top-left">{left_logo_html}</div>
   </div>
-  <div class="event-title">{event_esc}</div>
+  <div class="event-title">{html.escape(event_title)}</div>
   <table class="meta-table">
     <tr>
       <td class="label-cell">Subject</td>
-      <td class="val-cell">{cname_esc}</td>
+      <td class="val-cell">{html.escape(course_name)}</td>
       <td class="label-cell">Date</td>
       <td class="val-cell"></td>
     </tr>
     <tr>
       <td class="label-cell">Code</td>
-      <td class="val-cell">{ccode_esc}</td>
+      <td class="val-cell">{html.escape(course_code)}</td>
       <td class="label-cell">Time</td>
       <td class="val-cell"></td>
     </tr>
@@ -618,99 +929,65 @@ def build_course_pdf_bytes(
 <html lang="ar" dir="rtl">
 <head>
 <meta charset="UTF-8">
+<title>{html.escape(course_display)}</title>
 <style>
   *, *::before, *::after {{ box-sizing: border-box; }}
-  @page {{
-    size: A4;
-    margin: 12mm 12mm;
-    background-color: #ffffff;
-  }}
+  @page {{ size: A4; margin: 12mm 12mm; background-color: #ffffff; }}
+  @media print {{ .no-print {{ display: none !important; }} }}
   body {{
-    margin: 0;
-    padding: 0;
-    font-family: 'Noto Sans Arabic', 'Noto Naskh Arabic', Arial, sans-serif;
-    color: #111111;
-    background-color: #ffffff;
-    font-size: 10.5pt;
-    line-height: 1.45;
+    margin: 0 auto; max-width: 210mm; padding: 10px;
+    font-family: 'Segoe UI', Tahoma, Arial, sans-serif;
+    color: #111111; background-color: #ffffff; font-size: 10.5pt; line-height: 1.45;
   }}
   .top-header {{ display: table; width: 100%; margin-bottom: 6px; }}
   .top-right {{ display: table-cell; width: 25%; text-align: right; vertical-align: middle; }}
   .top-center {{ display: table-cell; width: 35%; text-align: center; vertical-align: middle; }}
   .top-left {{ display: table-cell; width: 40%; text-align: left; vertical-align: middle; }}
-  .event-title {{
-    text-align: center;
-    font-family: 'Noto Kufi Arabic', 'Noto Sans Arabic', sans-serif;
-    font-size: 13.5pt;
-    font-weight: bold;
-    margin: 8px 0 12px 0;
-  }}
+  .event-title {{ text-align: center; font-size: 13.5pt; font-weight: bold; margin: 8px 0 12px 0; }}
   table.meta-table {{ width: 100%; border-collapse: collapse; margin-bottom: 10px; direction: ltr; }}
   table.meta-table td {{ border: 1px solid #1a1a1a; padding: 6px 8px; text-align: center; font-size: 10pt; }}
   table.meta-table td.label-cell {{ font-weight: bold; width: 15%; background-color: #f3f4f6; }}
   table.meta-table td.val-cell {{ width: 35%; font-weight: bold; }}
-  .sub-bar {{
-    display: table; width: 100%; margin: 8px 0;
-    font-family: 'Noto Kufi Arabic', 'Noto Sans Arabic', sans-serif; font-weight: bold; font-size: 9.5pt;
-  }}
+  .sub-bar {{ display: table; width: 100%; margin: 8px 0; font-weight: bold; font-size: 9.5pt; }}
   .sub-bar-right {{ display: table-cell; text-align: right; width: 55%; }}
   .sub-bar-left {{ display: table-cell; text-align: left; width: 45%; }}
   table.students-table {{ width: 100%; border-collapse: collapse; margin-bottom: 14px; }}
   table.students-table th, table.students-table td {{
     border: 1px solid #1a1a1a; padding: 6px 8px; text-align: center; font-size: 10pt;
   }}
-  table.students-table th {{
-    font-family: 'Noto Kufi Arabic', 'Noto Sans Arabic', sans-serif;
-    background-color: #eceff1; font-weight: bold; font-size: 9.5pt;
-  }}
+  table.students-table th {{ background-color: #eceff1; font-weight: bold; font-size: 9.5pt; }}
   tr {{ page-break-inside: avoid; }}
-  .counts-bar {{
-    display: table; width: 100%; margin: 8px 0;
-    font-family: 'Noto Kufi Arabic', 'Noto Sans Arabic', sans-serif; font-weight: bold; font-size: 9.5pt;
-  }}
+  .counts-bar {{ display: table; width: 100%; margin: 8px 0; font-weight: bold; font-size: 9.5pt; }}
   .counts-right {{ display: table-cell; text-align: right; width: 50%; }}
   .counts-left {{ display: table-cell; text-align: left; width: 50%; }}
   table.absence-table {{ width: 100%; border-collapse: collapse; margin-bottom: 16px; }}
   table.absence-table th, table.absence-table td {{
     border: 1px solid #1a1a1a; padding: 5px 6px; text-align: center; font-size: 9.5pt; height: 24px;
   }}
-  table.absence-table th {{
-    font-family: 'Noto Kufi Arabic', 'Noto Sans Arabic', sans-serif;
-    background-color: #eceff1; font-weight: bold;
-  }}
-  .sig-footer {{
-    display: table; width: 100%; margin-top: 16px;
-    font-family: 'Noto Kufi Arabic', 'Noto Sans Arabic', sans-serif; font-weight: bold; font-size: 10.5pt;
-  }}
+  table.absence-table th {{ background-color: #eceff1; font-weight: bold; }}
+  .sig-footer {{ display: table; width: 100%; margin-top: 16px; font-weight: bold; font-size: 10.5pt; }}
   .sig-right {{ display: table-cell; text-align: center; width: 50%; }}
   .sig-left {{ display: table-cell; text-align: center; width: 50%; }}
   .sig-footer-single {{
-    width: 45%;
-    margin: 22px auto 0 0;
-    text-align: center;
-    font-family: 'Noto Kufi Arabic', 'Noto Sans Arabic', sans-serif;
-    font-weight: bold;
-    font-size: 10.5pt;
-    page-break-inside: avoid;
+    width: 45%; margin: 22px auto 0 0; text-align: center;
+    font-weight: bold; font-size: 10.5pt; page-break-inside: avoid;
   }}
   .sig-line {{
-    margin-top: 24px;
-    border-top: 1px dashed #333333;
-    padding-top: 6px;
-    font-size: 9.5pt;
-    font-weight: normal;
+    margin-top: 24px; border-top: 1px dashed #333333;
+    padding-top: 6px; font-size: 9.5pt; font-weight: normal;
   }}
 </style>
 </head>
 <body>
+{_print_toolbar_html()}
 {body_inner}
 </body>
 </html>"""
-    return HTML(string=html_content, base_url=base_dir).write_pdf()
+    return html_content.encode("utf-8")
 
 
 def build_sections_multi_pdf_bytes(sections_list: list, report_type: str, include_date: bool = True) -> bytes:
-    base_dir, right_logo_html, left_logo_html = _get_logos_html()
+    _, right_logo_html, left_logo_html = _get_logos_html()
 
     if report_type == "Logbook Delivery":
         extra_headers = (
@@ -807,22 +1084,21 @@ def build_sections_multi_pdf_bytes(sections_list: list, report_type: str, includ
 <html lang="ar" dir="rtl">
 <head>
 <meta charset="UTF-8">
+<title>{html.escape(title_ar)}</title>
 <style>
   *, *::before, *::after {{ box-sizing: border-box; }}
   @page {{ size: A4; margin: 12mm 12mm; background-color: #ffffff; }}
+  @media print {{ .no-print {{ display: none !important; }} }}
   body {{
-    margin: 0; padding: 0;
-    font-family: 'Noto Sans Arabic', 'Noto Naskh Arabic', Arial, sans-serif;
+    margin: 0 auto; max-width: 210mm; padding: 10px;
+    font-family: 'Segoe UI', Tahoma, Arial, sans-serif;
     color: #111111; background-color: #ffffff; font-size: 10pt; line-height: 1.4;
   }}
   .top-header {{ display: table; width: 100%; margin-bottom: 6px; }}
   .top-right {{ display: table-cell; width: 25%; text-align: right; vertical-align: middle; }}
   .top-center {{ display: table-cell; width: 35%; text-align: center; vertical-align: middle; }}
   .top-left {{ display: table-cell; width: 40%; text-align: left; vertical-align: middle; }}
-  .event-title {{
-    text-align: center; font-family: 'Noto Kufi Arabic', 'Noto Sans Arabic', sans-serif;
-    font-size: 13pt; font-weight: bold; margin: 6px 0 10px 0;
-  }}
+  .event-title {{ text-align: center; font-size: 13pt; font-weight: bold; margin: 6px 0 10px 0; }}
   table.meta-table {{ width: 100%; border-collapse: collapse; margin-bottom: 10px; direction: ltr; }}
   table.meta-table td {{ border: 1px solid #1a1a1a; padding: 5px 8px; text-align: center; font-size: 9.5pt; }}
   table.meta-table td.label-cell {{ font-weight: bold; width: 14%; background-color: #f3f4f6; }}
@@ -831,23 +1107,18 @@ def build_sections_multi_pdf_bytes(sections_list: list, report_type: str, includ
   table.students-table th, table.students-table td {{
     border: 1px solid #1a1a1a; padding: 5px 7px; text-align: center; font-size: 9.5pt;
   }}
-  table.students-table th {{
-    font-family: 'Noto Kufi Arabic', 'Noto Sans Arabic', sans-serif;
-    background-color: #eceff1; font-weight: bold;
-  }}
+  table.students-table th {{ background-color: #eceff1; font-weight: bold; }}
   tr {{ page-break-inside: avoid; }}
-  .sig-footer {{
-    display: table; width: 100%; margin-top: 18px;
-    font-family: 'Noto Kufi Arabic', 'Noto Sans Arabic', sans-serif; font-weight: bold; font-size: 10pt;
-  }}
+  .sig-footer {{ display: table; width: 100%; margin-top: 18px; font-weight: bold; font-size: 10pt; }}
   .sig-right {{ display: table-cell; text-align: right; width: 100%; }}
 </style>
 </head>
 <body>
+{_print_toolbar_html()}
 {"".join(pages_html)}
 </body>
 </html>"""
-    return HTML(string=full_html, base_url=base_dir).write_pdf()
+    return full_html.encode("utf-8")
 
 
 def _format_conflict_course_list(raw_courses_str: str) -> str:
@@ -862,14 +1133,7 @@ def build_advisor_conflicts_pdf_bytes(
     day_df: pd.DataFrame,
     selected_advisor: str = "الكل",
 ) -> bytes:
-    """
-    يبني تقرير PDF رسمي بتنسيق الجامعة للكشوفات يوضح تعارضات طلاب الامتحان للمرشد الأكاديمي:
-    - تنسيق مضغوط ومرتب (fit) بدون زوائد
-    - صيغة المادة: 'CODE - Course Name'
-    - إزالة عمود 3 امتحانات في نفس اليوم إذا لم يوجد طالب لديه 3 امتحانات أو أكثر في نفس اليوم
-    - توقيع المرشد الأكاديمي في الأسفل بدون عبارة إعداد الكنترول.
-    """
-    base_dir, right_logo_html, left_logo_html = _get_logos_html()
+    _, right_logo_html, left_logo_html = _get_logos_html()
 
     student_map = {}
     has_any_3plus = False
@@ -1009,36 +1273,30 @@ def build_advisor_conflicts_pdf_bytes(
 <html lang="ar" dir="rtl">
 <head>
 <meta charset="UTF-8">
+<title>تعارضات طلاب الامتحان</title>
 <style>
   *, *::before, *::after {{ box-sizing: border-box; }}
   @page {{ size: A4; margin: 10mm 11mm; background-color: #ffffff; }}
+  @media print {{ .no-print {{ display: none !important; }} }}
   body {{
-    margin: 0; padding: 0;
-    font-family: 'Noto Sans Arabic', 'Noto Naskh Arabic', Arial, sans-serif;
+    margin: 0 auto; max-width: 210mm; padding: 10px;
+    font-family: 'Segoe UI', Tahoma, Arial, sans-serif;
     color: #111111; background-color: #ffffff; font-size: 8.8pt; line-height: 1.32;
   }}
   .top-header {{ display: table; width: 100%; margin-bottom: 4px; }}
   .top-right {{ display: table-cell; width: 25%; text-align: right; vertical-align: middle; }}
   .top-center {{ display: table-cell; width: 35%; text-align: center; vertical-align: middle; }}
   .top-left {{ display: table-cell; width: 40%; text-align: left; vertical-align: middle; }}
-  .event-title {{
-    text-align: center; font-family: 'Noto Kufi Arabic', 'Noto Sans Arabic', sans-serif;
-    font-size: 12pt; font-weight: bold; margin: 4px 0 5px 0;
-  }}
+  .event-title {{ text-align: center; font-size: 12pt; font-weight: bold; margin: 4px 0 5px 0; }}
   .advisor-banner {{
-    text-align: center; font-family: 'Noto Kufi Arabic', 'Noto Sans Arabic', sans-serif;
-    font-size: 10.2pt; font-weight: bold; color: #1f4e78;
-    border: 1px solid #1a1a1a; background-color: #f3f4f6;
-    padding: 4px 8px; margin-bottom: 8px;
+    text-align: center; font-size: 10.2pt; font-weight: bold; color: #1f4e78;
+    border: 1px solid #1a1a1a; background-color: #f3f4f6; padding: 4px 8px; margin-bottom: 8px;
   }}
   table.students-table {{ width: 100%; border-collapse: collapse; margin-bottom: 10px; table-layout: fixed; }}
   table.students-table th, table.students-table td {{
     border: 1px solid #1a1a1a; padding: 4px 6px; font-size: 8.4pt; vertical-align: middle; word-wrap: break-word;
   }}
-  table.students-table th {{
-    font-family: 'Noto Kufi Arabic', 'Noto Sans Arabic', sans-serif;
-    background-color: #eceff1; font-weight: bold; text-align: center; padding: 5px 6px;
-  }}
+  table.students-table th {{ background-color: #eceff1; font-weight: bold; text-align: center; padding: 5px 6px; }}
   td.st-name {{ text-align: right; font-weight: bold; }}
   td.st-id {{ text-align: center; font-weight: bold; }}
   td.st-conf {{ text-align: left; direction: ltr; }}
@@ -1046,22 +1304,19 @@ def build_advisor_conflicts_pdf_bytes(
   .crs-line {{ font-size: 8.2pt; color: #1f2937; padding-left: 4px; }}
   .slot-sep {{ border-top: 1px dashed #cbd5e1; margin: 4px 0; }}
   tr {{ page-break-inside: avoid; }}
-  .sig-footer {{
-    display: table; width: 100%; margin-top: 16px;
-    font-family: 'Noto Kufi Arabic', 'Noto Sans Arabic', sans-serif; font-weight: bold; font-size: 9.5pt;
-    page-break-inside: avoid;
-  }}
+  .sig-footer {{ display: table; width: 100%; margin-top: 16px; font-weight: bold; font-size: 9.5pt; page-break-inside: avoid; }}
   .sig-right {{ display: table-cell; text-align: right; width: 100%; }}
 </style>
 </head>
 <body>
+{_print_toolbar_html()}
 {"".join(pages_html)}
 </body>
 </html>"""
-    return HTML(string=full_html, base_url=base_dir).write_pdf()
+    return full_html.encode("utf-8")
 
 
-# ---------------- Excel Exam Conflict Helpers ----------------
+# ---------------- Exam Conflict Helpers ----------------
 
 def _parse_date_for_sort(date_str: str, day_str: str):
     day_order = {
@@ -1084,12 +1339,6 @@ def analyze_exam_conflicts(
     adv_df: pd.DataFrame,
     selected_advisor: str = "الكل",
 ) -> tuple:
-    """
-    يربط مواعيد الامتحانات بمسجلي المواد والمرشدين ويحسب:
-    1) Same Session / Time Overlap (تعارض في نفس اليوم ونفس السيشن/التوقيت)
-    2) Same Day Overlap (أكثر من امتحان في نفس اليوم)
-    3) Consecutive / 2-Day Exams (امتحانات في يومين متتاليين أو ضغط خلال يومين)
-    """
     if schedule_df.empty or reg_df.empty:
         return pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
 
@@ -1270,9 +1519,11 @@ if not st.session_state.authed:
     st.stop()
 
 settings = get_settings()
+win_state = evaluate_submission_window(settings)
+
 st.title(f"إدارة — {settings['event_name']}")
 
-top_b1, top_b2, _ = st.columns([1, 1.5, 4])
+top_b1, top_b2, top_b3, _ = st.columns([1, 1.4, 2.2, 2.4])
 with top_b1:
     if st.button("تسجيل خروج"):
         st.session_state.authed = False
@@ -1281,11 +1532,20 @@ with top_b2:
     if st.button("🔄 تحديث البيانات"):
         _cached_get_all.clear()
         st.rerun()
+with top_b3:
+    st.markdown(f"**حالة التقديم:** `{win_state['status_label']}`")
 
-tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
-    "⚙️ الإعدادات والتقديم",
+render_live_countdown(
+    deadline_dt=win_state["deadline_dt"],
+    allow_late=win_state["allow_late"],
+    manual_open=win_state["manual_open"],
+)
+
+tab1, tab2, tab3, tab4, tab5, tab6, tab7 = st.tabs([
+    "⚙️ الإعدادات والـ Deadline",
     "📤 رفع الإكسيل",
     "📊 متابعة المرشدين",
+    "⏰ المتأخرون وإرسال Alerts",
     "🖨️ تصدير PDF و Excel",
     "📋 كشوف السكاشن والـ Subgroups",
     "🗓️ Exam Conflict",
@@ -1293,12 +1553,36 @@ tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
 
 with tab1:
     new_event = st.text_input("اسم الـ Event / نوع الطلب:", value=settings["event_name"])
-    new_status = st.radio(
-        "حالة التقديم للمرشدين:",
-        ["Open", "Closed"],
-        index=0 if settings["registration_status"] == "Open" else 1,
-        horizontal=True,
+    c_s1, c_s2 = st.columns(2)
+    with c_s1:
+        new_status = st.radio(
+            "حالة التقديم الأساسية:",
+            ["Open", "Closed"],
+            index=0 if settings.get("registration_status", "Open") == "Open" else 1,
+            horizontal=True,
+        )
+    with c_s2:
+        new_allow_late = st.radio(
+            "بعد انتهاء الـ Deadline:",
+            ["No (قفل نهائي تلقائياً)", "Yes (السماح بتسجيل متأخر Late)"],
+            index=1 if str(settings.get("allow_late_submissions", "No")).strip().lower() in ("yes", "true", "1", "نعم") else 0,
+            horizontal=True,
+        )
+
+    parsed_dl = parse_deadline_dt(settings.get("deadline_datetime", ""))
+    default_date = parsed_dl.date() if parsed_dl else (datetime.now() + timedelta(days=3)).date()
+    default_time = parsed_dl.time().replace(microsecond=0) if parsed_dl else datetime.strptime("23:59:00", "%H:%M:%S").time()
+
+    dl_enabled = st.checkbox(
+        "تفعيل موعد Deadline محدد",
+        value=parsed_dl is not None,
     )
+    d_col1, d_col2 = st.columns(2)
+    with d_col1:
+        dl_date = st.date_input("تاريخ الـ Deadline:", value=default_date, disabled=not dl_enabled)
+    with d_col2:
+        dl_time = st.time_input("وقت الـ Deadline:", value=default_time, disabled=not dl_enabled)
+
     new_max = st.number_input(
         "الحد الأقصى للمواد لكل طالب:",
         min_value=1,
@@ -1308,16 +1592,21 @@ with tab1:
     new_ack = st.text_area(
         "نص الإقرار / الملاحظات في تقرير المرشدين (PDF):",
         value=settings.get("acknowledgment_note", DEFAULT_ACK_NOTE),
-        height=110,
+        height=100,
     )
+
     if st.button("حفظ الإعدادات", type="primary"):
         updated_settings = dict(settings)
         updated_settings["event_name"] = new_event.strip()
         updated_settings["registration_status"] = new_status
+        updated_settings["allow_late_submissions"] = "Yes" if new_allow_late.startswith("Yes") else "No"
+        updated_settings["deadline_datetime"] = (
+            f"{dl_date.strftime('%Y-%m-%d')} {dl_time.strftime('%H:%M:%S')}" if dl_enabled else ""
+        )
         updated_settings["max_courses_per_student"] = str(new_max)
         updated_settings["acknowledgment_note"] = new_ack.strip()
         save_settings(updated_settings)
-        st.success("تم حفظ الإعدادات ونص التقرير في Google Sheets.")
+        st.success("تم حفظ الإعدادات وموعد الـ Deadline في Google Sheets.")
         st.rerun()
 
 with tab2:
@@ -1375,6 +1664,155 @@ with tab3:
         st.info("لا توجد بيانات مرشدين بعد.")
 
 with tab4:
+    st.subheader("متابعة المتأخرين وإرسال تنبيهات البريد (1st / 2nd / 3rd Alert)")
+    st.caption(
+        f"يتم جلب إيميلات المرشدين من شيت `Advisor_Credentials`، والإرسال من العنوان المحدد في `st.secrets` (`{get_secret('smtp_from_email') or 'info@announcements...'}`)."
+    )
+
+    adv_df_t4 = load_df("Advisors_Data")
+    req_df_t4 = load_df("Event_Requests")
+    cred_df_t4 = load_df("Advisor_Credentials")
+    alerts_log_t4 = load_df("Alerts_Log")
+
+    if not req_df_t4.empty and "Event_Name" in req_df_t4.columns:
+        req_ev_t4 = req_df_t4[req_df_t4["Event_Name"].astype(str).str.strip() == settings["event_name"]].copy()
+    else:
+        req_ev_t4 = pd.DataFrame()
+
+    late_df = compute_late_advisors_df(adv_df_t4, req_ev_t4, cred_df_t4, alerts_log_t4)
+
+    if late_df.empty:
+        st.info("لا توجد بيانات مرشدين في `Advisors_Data` بعد.")
+    else:
+        only_pending_view = st.checkbox("عرض المتأخرين / أصحاب الطلاب الناقصين فقط", value=True, key="t4_only_pend")
+        disp_late = late_df[late_df["Pending_Students"] > 0].copy() if only_pending_view else late_df.copy()
+
+        m_a, m_b, m_c = st.columns(3)
+        m_a.metric("إجمالي المرشدين", len(late_df))
+        m_b.metric("مرشدون لديهم طلاب متبقون", int((late_df["Pending_Students"] > 0).sum()))
+        m_c.metric("إجمالي الطلاب غير المسجلين", int(late_df["Pending_Students"].sum()))
+
+        st.dataframe(disp_late, use_container_width=True, hide_index=True)
+
+        st.divider()
+        st.markdown("### ✉️ إرسال تنبيه للمتأخرين")
+
+        al_c1, al_c2 = st.columns(2)
+        with al_c1:
+            alert_level = st.selectbox(
+                "مستوى التنبيه (Alert Level):",
+                ["1st Alert", "2nd Alert", "3rd / Final Alert"],
+                key="t4_alert_level",
+            )
+        with al_c2:
+            target_scope = st.radio(
+                "لمن يُرسل التنبيه؟",
+                ["كل المتأخرين (Pending > 0)", "تحديد مرشدين معينين"],
+                horizontal=True,
+                key="t4_scope",
+            )
+
+        pending_candidates = late_df[late_df["Pending_Students"] > 0].copy()
+        if target_scope == "كل المتأخرين (Pending > 0)":
+            selected_recipients = pending_candidates
+        else:
+            all_adv_choices = late_df["Advisor_Name"].tolist()
+            default_picks = pending_candidates["Advisor_Name"].tolist()
+            picked_advs = st.multiselect(
+                "اختر المرشدين:",
+                options=all_adv_choices,
+                default=default_picks,
+                key="t4_picked_advs",
+            )
+            selected_recipients = late_df[late_df["Advisor_Name"].isin(picked_advs)].copy()
+
+        custom_alert_note = st.text_area(
+            "ملاحظة إضافية في الإيميل (اختياري):",
+            placeholder="مثال: You have to fill the form please for your students before the deadline.",
+            height=75,
+            key="t4_custom_note",
+        )
+
+        if not selected_recipients.empty:
+            sample_row = selected_recipients.iloc[0]
+            prev_subj, prev_body = build_alert_email_body(
+                advisor_name=sample_row["Advisor_Name"],
+                event_name=settings["event_name"],
+                pending_count=int(sample_row["Pending_Students"]),
+                deadline_str=settings.get("deadline_datetime", ""),
+                alert_level=alert_level,
+                custom_note=custom_alert_note,
+            )
+            with st.expander("معاينة نص الإيميل المرسل"):
+                st.text(f"Subject: {prev_subj}\n\n{prev_body}")
+
+        if st.button("🚀 إرسال التنبيهات الآن", type="primary", key="t4_send_btn"):
+            if selected_recipients.empty:
+                st.warning("لا يوجد مرشدون محددون للإرسال.")
+            else:
+                sent_ok = 0
+                sent_fail = 0
+                log_rows = []
+                now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                prog = st.progress(0)
+                total_rec = len(selected_recipients)
+
+                for idx_r, (_, r_item) in enumerate(selected_recipients.iterrows(), start=1):
+                    adv_n = str(r_item["Advisor_Name"]).strip()
+                    to_m = str(r_item["Email"]).strip()
+                    pend_c = int(r_item["Pending_Students"])
+
+                    if not to_m or "@" not in to_m:
+                        sent_fail += 1
+                        log_rows.append([
+                            now_str, settings["event_name"], adv_n, to_m or "MISSING",
+                            pend_c, alert_level, "Failed: No valid email in Advisor_Credentials"
+                        ])
+                    else:
+                        subj, body_t = build_alert_email_body(
+                            advisor_name=adv_n,
+                            event_name=settings["event_name"],
+                            pending_count=pend_c,
+                            deadline_str=settings.get("deadline_datetime", ""),
+                            alert_level=alert_level,
+                            custom_note=custom_alert_note,
+                        )
+                        ok, info_msg = send_alert_email(to_m, subj, body_t)
+                        if ok:
+                            sent_ok += 1
+                            log_rows.append([
+                                now_str, settings["event_name"], adv_n, to_m,
+                                pend_c, alert_level, "Sent"
+                            ])
+                        else:
+                            sent_fail += 1
+                            log_rows.append([
+                                now_str, settings["event_name"], adv_n, to_m,
+                                pend_c, alert_level, f"Failed: {info_msg}"
+                            ])
+                    prog.progress(idx_r / total_rec)
+
+                if log_rows:
+                    append_rows_to_sheet(
+                        "Alerts_Log",
+                        ["Sent_At", "Event_Name", "Advisor_Name", "Email", "Pending_Students", "Alert_Level", "Status"],
+                        log_rows,
+                    )
+
+                if sent_ok > 0:
+                    st.success(f"تم إرسال {sent_ok} تنبيه بنجاح.")
+                if sent_fail > 0:
+                    st.error(f"تعذر إرسال {sent_fail} رسالة — راجع عمود Status في سجل التنبيهات بالأسفل.")
+                st.rerun()
+
+        st.markdown("### 📜 سجل التنبيهات المرسلة (`Alerts_Log`)")
+        alerts_log_fresh = load_df("Alerts_Log")
+        if not alerts_log_fresh.empty:
+            st.dataframe(alerts_log_fresh, use_container_width=True, hide_index=True)
+        else:
+            st.caption("لم يتم إرسال تنبيهات بعد.")
+
+with tab5:
     req_df = load_df("Event_Requests")
     if req_df.empty:
         st.info("لا توجد طلبات مسجلة بعد.")
@@ -1414,7 +1852,7 @@ with tab4:
             st.divider()
 
         if not req_ev.empty and crs_col:
-            st.markdown("### 📄 تصدير كشوفات PDF")
+            st.markdown("### 📄 تصدير كشوفات للطباعة (Print / Save as PDF)")
             pdf_mode = st.radio(
                 "هل الكشف المطلوب تصديره **تظلم** أم **قايمة (لجنة امتحانية)**؟",
                 ["قايمة (لجنة امتحانية)", "تظلم"],
@@ -1428,17 +1866,17 @@ with tab4:
             col1, col2 = st.columns(2)
             with col1:
                 sel_course = st.selectbox("اختر مادة:", courses_list)
-                if st.button("توليد PDF للمادة"):
+                if st.button("توليد كشف المادة"):
                     sub_c = req_ev[req_ev[crs_col].astype(str).str.strip() == sel_course]
-                    pdf_data = build_course_pdf_bytes(
+                    html_data = build_course_pdf_bytes(
                         settings["event_name"], sel_course, sub_c, export_mode=pdf_mode
                     )
                     safe_name = re.sub(r"[^\w\-]+", "_", sel_course)
                     st.download_button(
-                        f"تحميل {safe_name}.pdf",
-                        data=pdf_data,
-                        file_name=f"{safe_name}.pdf",
-                        mime="application/pdf",
+                        f"تحميل {safe_name}.html (افتحه واضغط طباعة PDF)",
+                        data=html_data,
+                        file_name=f"{safe_name}.html",
+                        mime="text/html",
                     )
             with col2:
                 if st.button("توليد ZIP لكل المواد"):
@@ -1446,19 +1884,19 @@ with tab4:
                     with zipfile.ZipFile(zip_buf, "w", zipfile.ZIP_DEFLATED) as zf:
                         for c in courses_list:
                             sub_c = req_ev[req_ev[crs_col].astype(str).str.strip() == c]
-                            pdf_bytes = build_course_pdf_bytes(
+                            html_bytes = build_course_pdf_bytes(
                                 settings["event_name"], c, sub_c, export_mode=pdf_mode
                             )
                             safe_c = re.sub(r"[^\w\-]+", "_", c)
-                            zf.writestr(f"{safe_c}.pdf", pdf_bytes)
+                            zf.writestr(f"{safe_c}.html", html_bytes)
                     st.download_button(
                         "تحميل كل المواد (ZIP)",
                         data=zip_buf.getvalue(),
-                        file_name=f"{re.sub(r'[^\w\-]+', '_', settings['event_name'])}_PDFs.zip",
+                        file_name=f"{re.sub(r'[^\w\-]+', '_', settings['event_name'])}_Sheets.zip",
                         mime="application/zip",
                     )
 
-with tab5:
+with tab6:
     st.subheader("توليد كشوف السكاشن والـ Subgroups (بالمادة أو باسم الدكتور)")
 
     up_c1, up_c2 = st.columns(2)
@@ -1529,7 +1967,7 @@ with tab5:
         ):
             crs_s = str(crs).strip()
             sec_s = str(sec).strip()
-            inst_list = split_cell_names(inst_raw, reference_advisors=reference_advisors)
+            inst_list = [x for x in str(inst_raw or "").split(" - ") if x.strip()]
             is_sub = sec_s.lower().startswith("subgroup:")
             sub_clean = sec_s.split(":", 1)[1].strip() if is_sub else sec_s
             grouped_sections.append({
@@ -1616,17 +2054,17 @@ with tab5:
 
             exp_c1, exp_c2 = st.columns(2)
             with exp_c1:
-                if st.button("🖨️ توليد ملف PDF واحد مدمج لكل السكاشن المختارة", type="primary", key="tab5_gen_pdf"):
-                    merged_pdf = build_sections_multi_pdf_bytes(
+                if st.button("🖨️ توليد ملف مدمج للطباعة (PDF) لكل السكاشن المختارة", type="primary", key="tab5_gen_pdf"):
+                    merged_html = build_sections_multi_pdf_bytes(
                         selected_items,
                         report_type=sec_report_type,
                         include_date=sec_include_date,
                     )
                     st.download_button(
-                        "📥 تحميل ملف الـ PDF المدمج",
-                        data=merged_pdf,
-                        file_name=f"{re.sub(r'[^\w\-]+', '_', sec_report_type)}_Sections.pdf",
-                        mime="application/pdf",
+                        "📥 تحميل ملف الكشوف المدمج (.html للطباعة كـ PDF)",
+                        data=merged_html,
+                        file_name=f"{re.sub(r'[^\w\-]+', '_', sec_report_type)}_Sections.html",
+                        mime="text/html",
                         key="tab5_dl_pdf",
                     )
 
@@ -1668,7 +2106,7 @@ with tab5:
                     key="tab5_dl_excel",
                 )
 
-with tab6:
+with tab7:
     st.subheader("تحليل تعارضات وضغط الامتحانات من ملف Excel (Exam Conflict & Advisor Filter)")
 
     u_col1, u_col2, u_col3 = st.columns(3)
@@ -1855,17 +2293,17 @@ with tab6:
         dl_c1, dl_c2 = st.columns(2)
 
         with dl_c1:
-            advisor_pdf_bytes = build_advisor_conflicts_pdf_bytes(
+            advisor_html_bytes = build_advisor_conflicts_pdf_bytes(
                 event_title=settings["event_name"],
                 sess_df=sess_df,
                 day_df=day_df,
                 selected_advisor=res_adv,
             )
             st.download_button(
-                "📄 تحميل تقرير المرشدين PDF (فورمات الجامعة)",
-                data=advisor_pdf_bytes,
-                file_name=f"Advisor_Exam_Conflicts_{safe_adv}.pdf",
-                mime="application/pdf",
+                "📄 تحميل تقرير المرشدين (فورمات الجامعة للطباعة PDF)",
+                data=advisor_html_bytes,
+                file_name=f"Advisor_Exam_Conflicts_{safe_adv}.html",
+                mime="text/html",
                 key="tab6_dl_pdf",
             )
 
