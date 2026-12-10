@@ -2,9 +2,11 @@ import html
 import io
 import os
 import re
+import time
 import zipfile
 import pandas as pd
 import requests
+from requests.exceptions import ReadTimeout, RequestException
 import streamlit as st
 from weasyprint import HTML
 
@@ -46,24 +48,43 @@ def _pick_col(df: pd.DataFrame, candidates: list, fallback_idx: int = None) -> s
     return ""
 
 
-def call_sheet_api(action: str, sheet_name: str, rows=None) -> dict:
+def call_sheet_api(action: str, sheet_name: str, rows=None, timeout: int = 60, retries: int = 2) -> dict:
     url = str(st.secrets["apps_script_url"]).strip()
     token = str(st.secrets["apps_script_token"]).strip()
     payload = {"token": token, "action": action, "sheet": sheet_name}
     if rows is not None:
         payload["rows"] = rows
-    resp = requests.post(url, json=payload, timeout=30)
-    resp.raise_for_status()
-    data = resp.json()
-    if data.get("status") != "ok":
-        st.error(f"رد السيرفر ({sheet_name}): {data}")
-        st.stop()
-    return data
+
+    for attempt in range(retries + 1):
+        try:
+            resp = requests.post(url, json=payload, timeout=timeout)
+            resp.raise_for_status()
+            data = resp.json()
+            if data.get("status") != "ok":
+                st.error(f"رد السيرفر ({sheet_name}): {data}")
+                st.stop()
+            return data
+        except ReadTimeout:
+            if attempt < retries:
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            st.warning(
+                f"انتهت مهلة الانتظار أثناء الاتصال بـ ({sheet_name}) لأن استجابة Google Apps Script استغرقت وقتاً طويلاً. اضغط على زر التحديث أو أعد المحاولة بعد لحظات."
+            )
+            st.stop()
+        except RequestException as e:
+            st.error(f"تعذر الاتصال بـ Google Sheets ({sheet_name}): {e}")
+            st.stop()
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def _cached_get_all(sheet_name: str) -> list:
+    res = call_sheet_api("get_all", sheet_name, timeout=60, retries=2)
+    return res.get("records", [])
 
 
 def load_df(sheet_name: str) -> pd.DataFrame:
-    res = call_sheet_api("get_all", sheet_name)
-    records = res.get("records", [])
+    records = _cached_get_all(sheet_name)
     return pd.DataFrame(records)
 
 
@@ -76,7 +97,8 @@ def replace_sheet(sheet_name: str, rows: list):
             )
             for cell in r
         ])
-    call_sheet_api("replace_all", sheet_name, rows=clean_rows)
+    call_sheet_api("replace_all", sheet_name, rows=clean_rows, timeout=90, retries=1)
+    _cached_get_all.clear()
 
 
 def get_settings() -> dict:
@@ -655,9 +677,15 @@ if not st.session_state.authed:
 settings = get_settings()
 st.title(f"إدارة — {settings['event_name']}")
 
-if st.button("تسجيل خروج"):
-    st.session_state.authed = False
-    st.rerun()
+top_b1, top_b2, _ = st.columns([1, 1.5, 4])
+with top_b1:
+    if st.button("تسجيل خروج"):
+        st.session_state.authed = False
+        st.rerun()
+with top_b2:
+    if st.button("🔄 تحديث البيانات"):
+        _cached_get_all.clear()
+        st.rerun()
 
 tab1, tab2, tab3, tab4, tab5 = st.tabs([
     "⚙️ الإعدادات والتقديم",
@@ -851,7 +879,6 @@ with tab5:
             key="tab5_adv_up",
         )
 
-    # تحميل قائمة المرشدين المرجعية لفصل الأسماء المتعددة بدقة
     if direct_adv_file is not None:
         adv_source_df = parse_advisors_excel(direct_adv_file)
     else:
@@ -866,7 +893,6 @@ with tab5:
                 adv_map_norm.setdefault(normalize_name(clean_v), clean_v)
         reference_advisors = sorted(adv_map_norm.values(), key=lambda x: x.lower())
 
-    # تحميل بيانات المواد والسكاشن
     if direct_reg_file is not None:
         reg_source_df = parse_registration_excel(direct_reg_file)
     else:
@@ -896,7 +922,6 @@ with tab5:
             key="tab5_filter_mode",
         )
 
-        # تجهيز هيكل السكاشن من الجدول
         grouped_sections = []
         for (crs, sec, inst_raw), grp_df in reg_source_df.groupby(
             ["Course", "Section", "Instructors"], dropna=False, sort=False
